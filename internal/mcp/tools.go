@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sync"
 
 	"github.com/schovi/shelli/internal/daemon"
@@ -15,9 +16,13 @@ import (
 
 const (
 	instructions = "Terminal sessions that stay alive between calls and can be shared between agents. " +
-		"Use them for SSH, REPLs, database CLIs, debuggers, long-running processes, programs that ask questions, and full-screen apps. " +
-		"Use your normal shell tool for one-off commands. " +
-		"Typical flow: create, then exec for each line, then manage with action kill."
+		"Use them for SSH, REPLs, database CLIs, debuggers, programs that ask questions or need a real terminal, processes to watch, and full-screen apps. " +
+		"Use your normal shell tool for commands that just run and exit. " +
+		"create starts a program and returns its first output. exec types a line and returns the output. " +
+		"send presses keys, such as arrows or Ctrl+C. Use send, not exec, in full-screen apps. " +
+		"read gets later output. " +
+		"When you are done, remove the session with manage and action kill, even if its program already ended. " +
+		"If you load tools on demand, load create, exec, send, read and manage together."
 
 	execSettleMs      = 2000
 	sendSettleMs      = 500
@@ -67,7 +72,7 @@ func object(properties map[string]interface{}, required ...string) map[string]in
 }
 
 var (
-	waitPatternSchema = property("string", "Return when this regex matches the output. A prompt does not end the wait, and silence does only with settle_ms")
+	waitPatternSchema = property("string", "Wait for this regex, not for a prompt. Silence ends the wait only with settle_ms")
 	stripSchema       = property("boolean", "Remove colors and control codes. Default true")
 	limitSchema       = property("integer", "Default 50000. Longer output loses its middle")
 )
@@ -81,6 +86,9 @@ var createSchema = object(map[string]interface{}{
 	"rows":          property("integer", "Default 24"),
 	"tui":           property("boolean", "Set for full-screen apps such as vim or htop. Calls then return the current screen"),
 	"if_not_exists": property("boolean", "Reuse a running session with this name"),
+	"settle_ms":     property("integer", "Without a prompt, return after this much silence. Default 2000, tui 500"),
+	"wait_pattern":  waitPatternSchema,
+	"timeout_sec":   property("integer", "Default 10"),
 }, "name")
 
 var execSchema = object(map[string]interface{}{
@@ -135,9 +143,9 @@ var manageSchema = object(map[string]interface{}{
 
 func NewToolRegistry() *ToolRegistry {
 	r := &ToolRegistry{client: daemon.NewClient()}
-	r.register("create", "Start a persistent terminal session.", createSchema, r.callCreate)
-	r.register("exec", "Type a line, press Enter, and return the output when the prompt is back.", execSchema, r.callExec)
-	r.register("send", "Send keystrokes and return the resulting output or screen. Use it for control keys, full-screen apps, and answers without Enter.", sendSchema, r.callSend)
+	r.register("create", "Start a persistent terminal session and return its first output or screen.", createSchema, r.callCreate)
+	r.register("exec", "Type a line, press Enter, and return the output when the prompt is back. For single keys and full-screen apps, use send.", execSchema, r.callExec)
+	r.register("send", "Press keys and return the resulting output or screen. Use it for control keys, arrows, full-screen apps, and answers without Enter.", sendSchema, r.callSend)
 	r.register("read", "Return output that no earlier call returned. For a tui session, return the current screen.", readSchema, r.callRead)
 	r.register("list", "List sessions with their state and command.", listSchema, r.callList)
 	r.entries[len(r.entries)-1].def.Annotations = map[string]bool{"readOnlyHint": true}
@@ -199,14 +207,21 @@ type CreateArgs struct {
 	Rows        int      `json:"rows"`
 	TUI         bool     `json:"tui"`
 	IfNotExists bool     `json:"if_not_exists"`
+	OutputArgs
 }
 
-func (r *ToolRegistry) callCreate(_ context.Context, args json.RawMessage) (*CallToolResult, error) {
+func (r *ToolRegistry) callCreate(ctx context.Context, args json.RawMessage) (*CallToolResult, error) {
 	var a CreateArgs
 	if err := parseArgs(args, &a); err != nil {
 		return nil, err
 	}
-	data, err := r.client.Create(a.Name, daemon.CreateOptions{
+	if err := a.validate(); err != nil {
+		return nil, err
+	}
+	if _, err := regexp.Compile(a.WaitPattern); err != nil {
+		return nil, fmt.Errorf("invalid pattern: %w", err)
+	}
+	_, err := r.client.Create(a.Name, daemon.CreateOptions{
 		Command:     a.Command,
 		Env:         a.Env,
 		Cwd:         a.Cwd,
@@ -218,7 +233,34 @@ func (r *ToolRegistry) callCreate(_ context.Context, args json.RawMessage) (*Cal
 	if err != nil {
 		return nil, err
 	}
-	return jsonResult(data), nil
+
+	options := daemon.WaitOptions{
+		WaitPattern: a.WaitPattern, TimeoutSec: a.TimeoutSec, Unread: true,
+		// A new full-screen app draws something, so wait for it.
+		AllowNoOutput: !a.TUI || a.IfNotExists,
+	}
+	if a.WaitPattern == "" {
+		options.WaitPrompt = true
+		options.SettleMs = execSettleMs
+		if a.TUI {
+			options.SettleMs = sendSettleMs
+		}
+	}
+	if a.SettleMs != nil {
+		options.SettleMs = *a.SettleMs
+	}
+	if options.TimeoutSec == 0 {
+		options.TimeoutSec = defaultTimeoutSec
+	}
+	output, end, err := r.client.WaitRead(ctx, a.Name, "", options)
+	result, err := r.outputResult(a.Name, "", output, end, a.OutputArgs, err)
+	if err != nil {
+		return nil, fmt.Errorf("session %q started, but its output is not available: %w", a.Name, err)
+	}
+	if info, err := r.client.Info(a.Name); err == nil && info.ExitCode != nil {
+		result.addExitCode(*info.ExitCode)
+	}
+	return result, nil
 }
 
 type OutputArgs struct {
@@ -311,7 +353,7 @@ func (r *ToolRegistry) exec(ctx context.Context, name string, options daemon.Exe
 	}
 	response, err := r.outputResult(name, "", result.Output, result.Position, args, err)
 	if response != nil && result.ExitCode != nil {
-		response.Content = append(response.Content, ContentBlock{Type: "text", Text: fmt.Sprintf("[the program ended with exit code %d]", *result.ExitCode)})
+		response.addExitCode(*result.ExitCode)
 	}
 	return response, err
 }

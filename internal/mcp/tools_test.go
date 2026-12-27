@@ -10,6 +10,7 @@ import (
 func TestInvalidArguments(t *testing.T) {
 	registry := NewToolRegistry()
 	for _, test := range []struct{ tool, args, want string }{
+		{"create", `{"name":"s","wait_pattern":"("}`, "invalid pattern"},
 		{"exec", `{"name":"s","input":"x","wait_prompt":true}`, "wait_prompt"},
 		{"exec", `{"name":"s","input":"x","settle_ms":0}`, "settle_ms must be"},
 		{"exec", `{"name":"s","input":"x","max_output_bytes":0}`, "max_output_bytes"},

@@ -127,5 +127,5 @@ func looksLikePrompt(line, previous string) bool {
 		return false
 	}
 	last, _ := utf8.DecodeLastRuneInString(trimmed)
-	return strings.ContainsRune("$%#>):❯➜λ»✗", last)
+	return strings.ContainsRune("$%#>):?]❯➜λ»✗", last)
 }

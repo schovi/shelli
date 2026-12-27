@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -15,8 +14,6 @@ import (
 
 const defaultMaxOutputBytes = 50000
 const maxSearchMatches = 200
-
-var trailingSpace = regexp.MustCompile(`(?m)[ \t]+$|[ \t\n]+\z`)
 
 func truncateOutput(output string, limit int) (string, bool) {
 	if len(output) <= limit {
@@ -57,6 +54,10 @@ func textResult(text string) *CallToolResult {
 	return &CallToolResult{Content: []ContentBlock{{Type: "text", Text: text}}}
 }
 
+func (r *CallToolResult) addExitCode(code int) {
+	r.Content = append(r.Content, ContentBlock{Type: "text", Text: fmt.Sprintf("[the program ended with exit code %d]", code)})
+}
+
 func jsonResult(value any) *CallToolResult {
 	data, _ := json.Marshal(value)
 	return textResult(string(data))
@@ -64,7 +65,7 @@ func jsonResult(value any) *CallToolResult {
 
 func outputResult(output string, limit int, stripAnsi bool, note error) *CallToolResult {
 	if stripAnsi {
-		output = trailingSpace.ReplaceAllString(vterm.StripDefault(output), "")
+		output = vterm.TrimPadding(vterm.StripDefault(output))
 	}
 	output, _ = truncateOutput(output, limit)
 	if output == "" {

@@ -107,6 +107,13 @@ func Strip(s string, cols int) string {
 	return trimTrailingEmptyLines(history.String())
 }
 
+var padding = regexp.MustCompile(`(?m)[ \t]+$|[ \t\n]+\z`)
+
+// TrimPadding removes the spaces and empty lines that fill a screen up to its size.
+func TrimPadding(s string) string {
+	return padding.ReplaceAllString(s, "")
+}
+
 // CursorLine returns the plain text before the cursor on its current row.
 func CursorLine(s string, cols int) string {
 	if s == "" {
