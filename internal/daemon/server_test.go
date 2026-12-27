@@ -853,3 +853,50 @@ func TestUnreadOutputIsReturnedOnce(t *testing.T) {
 		t.Errorf("other cursor: %q, %v", output, err)
 	}
 }
+
+func TestFullMemoryBufferKeepsPositions(t *testing.T) {
+	client, cleanup := setupTestServerWithStorage(t, NewMemoryStorage(64))
+	defer cleanup()
+	ctx := context.Background()
+	if _, err := client.Create("shell", CreateOptions{Command: "sh", Env: []string{"PS1=$ "}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range []string{"echo $((111111111*9)) filling the buffer up", "echo $((222222222*3)) filling the buffer up"} {
+		result, err := client.Exec(ctx, "shell", ExecOptions{Input: input, WaitPrompt: true, SettleMs: 2000, Unread: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := client.MarkRead("shell", "", result.Position); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result, err := client.Exec(ctx, "shell", ExecOptions{Input: "echo $((40+2))", WaitPattern: "42", TimeoutSec: 2, Unread: true})
+	if err != nil || !strings.Contains(result.Output, "42") || strings.Contains(result.Output, "filling") {
+		t.Fatalf("%+v, %v", result, err)
+	}
+	info, err := client.Info("shell")
+	if err != nil || info.BytesBuffered > 64 {
+		t.Errorf("info: %+v, %v", info, err)
+	}
+	if err := client.Clear("shell"); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := client.Exec(ctx, "shell", ExecOptions{Input: "echo $((50+5))", WaitPattern: "55", TimeoutSec: 2, Unread: true}); err != nil {
+		t.Errorf("after clear: %+v, %v", result, err)
+	}
+}
+
+func TestInvalidPatternSendsNothing(t *testing.T) {
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	if _, err := client.Create("cat", CreateOptions{Command: "cat"}); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := client.Exec(context.Background(), "cat", ExecOptions{Input: "typed", WaitPattern: "[", Unread: true}); result != nil || err == nil {
+		t.Errorf("%+v, %v", result, err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if output, _, err := client.Read("cat", ReadModeAll, 0, 0); err != nil || output != "" {
+		t.Errorf("input was sent: %q, %v", output, err)
+	}
+}

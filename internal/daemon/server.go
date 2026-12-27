@@ -685,7 +685,10 @@ func (s *Server) handleRead(req Request) Response {
 			return Response{Success: false, Error: fmt.Sprintf("read output: %v", err)}
 		}
 		result = string(output)
-		totalLen = int64(len(output))
+		totalLen, err = storage.Size(req.Name)
+		if err != nil {
+			return Response{Success: false, Error: fmt.Sprintf("get size: %v", err)}
+		}
 	}
 
 	if req.HeadLines > 0 || req.TailLines > 0 {
@@ -1122,7 +1125,7 @@ func (s *Server) handleInfo(req Request) Response {
 		return Response{Success: false, Error: fmt.Sprintf("load meta: %v", err)}
 	}
 
-	size, err := storage.Size(req.Name)
+	size, err := storage.Buffered(req.Name)
 	if err != nil && h.outputError == "" {
 		return Response{Success: false, Error: fmt.Sprintf("get size: %v", err)}
 	}

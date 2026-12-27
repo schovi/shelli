@@ -109,6 +109,10 @@ func (s *FileStorage) Size(session string) (int64, error) {
 	return info.Size(), nil
 }
 
+func (s *FileStorage) Buffered(session string) (int64, error) {
+	return s.Size(session)
+}
+
 func (s *FileStorage) Clear(session string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

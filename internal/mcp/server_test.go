@@ -340,3 +340,46 @@ func TestCancelledCallKeepsOutputUnread(t *testing.T) {
 		t.Fatal("a cancelled call consumed output or answered")
 	}
 }
+
+type brokenWriter struct{}
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestLostResponseKeepsOutputUnread(t *testing.T) {
+	tools := &ToolRegistry{}
+	tools.register("read", "", nil, func(context.Context, json.RawMessage) (*CallToolResult, error) {
+		return &CallToolResult{delivered: func() { t.Error("a lost response consumed output") }}, nil
+	})
+	input := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"name":"one"}}}` + "\n")
+	server := &Server{reader: bufio.NewReader(input), writer: brokenWriter{}, tools: tools}
+	if err := server.Run(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSlowDeliveryDoesNotBlockOtherCalls(t *testing.T) {
+	tools := &ToolRegistry{}
+	delivering, release := make(chan struct{}), make(chan struct{})
+	tools.register("slow", "", nil, func(context.Context, json.RawMessage) (*CallToolResult, error) {
+		return &CallToolResult{delivered: func() { close(delivering); <-release }}, nil
+	})
+	input, writer := io.Pipe()
+	output := make(responseLines, 2)
+	server := &Server{reader: bufio.NewReader(input), writer: output, tools: tools}
+	done := make(chan error, 1)
+	go func() { done <- server.Run() }()
+	_, _ = io.WriteString(writer, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow","arguments":{"name":"one"}}}`+"\n")
+	<-delivering
+	<-output
+	go func() { _, _ = io.WriteString(writer, `{"jsonrpc":"2.0","id":2,"method":"ping"}`+"\n") }()
+	select {
+	case <-output:
+	case <-time.After(2 * time.Second):
+		t.Error("ping waits for another session's delivery")
+	}
+	close(release)
+	_ = writer.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

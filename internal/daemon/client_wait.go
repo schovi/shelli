@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -85,6 +86,9 @@ type ExecResult struct {
 }
 
 func (c *Client) Exec(ctx context.Context, name string, opts ExecOptions) (*ExecResult, error) {
+	if _, err := regexp.Compile(opts.WaitPattern); err != nil {
+		return nil, fmt.Errorf("invalid pattern: %w", err)
+	}
 	position, err := c.size(ctx, name, readModeFrom, "")
 	if err != nil {
 		return nil, err
@@ -137,7 +141,7 @@ func (c *Client) Exec(ctx context.Context, name string, opts ExecOptions) (*Exec
 	}
 	if opts.Unread {
 		var readErr error
-		if output, end, readErr = c.includeUnread(ctx, name, position, start, output, end); readErr != nil {
+		if output, end, readErr = c.includeUnread(ctx, name, "", position, start, output, end); readErr != nil {
 			return nil, readErr
 		}
 	}
@@ -145,6 +149,9 @@ func (c *Client) Exec(ctx context.Context, name string, opts ExecOptions) (*Exec
 }
 
 func (c *Client) WaitRead(ctx context.Context, name, cursor string, opts WaitOptions) (string, int, error) {
+	if _, err := regexp.Compile(opts.WaitPattern); err != nil {
+		return "", 0, fmt.Errorf("invalid pattern: %w", err)
+	}
 	position, err := c.size(ctx, name, readModeFrom, cursor)
 	if err != nil {
 		return "", 0, err
@@ -164,8 +171,8 @@ func (c *Client) WaitRead(ctx context.Context, name, cursor string, opts WaitOpt
 	if err := ctx.Err(); err != nil {
 		return output, end, err
 	}
-	if opts.Unread && position.supportsRange {
-		output, end, err = c.includeUnread(ctx, name, position, start, output, end)
+	if opts.Unread {
+		output, end, err = c.includeUnread(ctx, name, cursor, position, start, output, end)
 		if err != nil {
 			return "", 0, err
 		}
@@ -197,9 +204,12 @@ func (c *Client) Unread(ctx context.Context, name, cursor string) (string, int, 
 	return output.Text, output.Position, err
 }
 
-func (c *Client) includeUnread(ctx context.Context, name string, position outputPosition, start int, output string, end int) (string, int, error) {
-	if position.tuiMode || !position.supportsRange || position.read >= start {
+func (c *Client) includeUnread(ctx context.Context, name, cursor string, position outputPosition, start int, output string, end int) (string, int, error) {
+	if position.tuiMode || (position.supportsRange && position.read >= start) {
 		return output, end, nil
+	}
+	if !position.supportsRange {
+		return c.ReadWithCursor(name, ReadModeNew, cursor, 0, 0)
 	}
 	unread, _, err := c.readFrom(ctx, name, position.read, false)
 	return unread.Text, unread.Position, err

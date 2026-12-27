@@ -3,13 +3,15 @@ package wait
 import (
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
 
 const (
-	maxEscapeBytes = 32
+	maxEscapeBytes  = 32
+	maxPromptLength = 64
 
 	outputStartMark = "\x1b]133;C"  // Shell integration: the output of the command starts here.
 	editorEndMark   = "\x1b[?2004l" // A line editor turns bracketed paste off when Enter ends the line.
@@ -18,6 +20,8 @@ const (
 var (
 	escapePrefix = regexp.MustCompile(`^\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-Z\\^-~])`)
 
+	cursorLeft = regexp.MustCompile(`^\x1b\[(\d*)D$`)
+
 	// Titles and marks after the echo can repeat the command.
 	leadingMarks    = regexp.MustCompile(`^(?:[\r\n]|\x1b\[[0-?]*[ -/]*[@-~])*(?:\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)(?:[\r\n]|\x1b\[[0-?]*[ -/]*[@-~])*)*\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
 	unfinishedMarks = regexp.MustCompile(`^(?:[\r\n]|\x1b\[[0-?]*[ -/]*[@-~])*\x1b\][^\x07\x1b]*\x1b?$`)
@@ -25,6 +29,7 @@ var (
 
 // afterEcho returns the output after the echo of a typed line, or "" while the echo still arrives.
 // Without an echo it returns all output.
+// shortcut: it follows only the first line of multi-line input, extend it when patterns match later lines too early.
 func afterEcho(output, input string) string {
 	input, _, _ = strings.Cut(strings.TrimLeft(input, "\r\n"), "\n")
 	input, _, _ = strings.Cut(input, "\r")
@@ -36,20 +41,32 @@ func afterEcho(output, input string) string {
 	if mark := strings.Index(output, outputStartMark); mark >= 0 {
 		return afterMarks(output[mark:])
 	}
-	end, traced := traceEcho(output, want)
-	if !traced {
-		// Line editors redraw long lines in ways that the trace cannot follow.
-		mark := strings.Index(output, editorEndMark)
-		if mark < 0 || len(visible([]rune(escapeSequence.ReplaceAllString(output[:mark], "")))) == 0 {
+	if end, traced := traceEcho(output, want); traced {
+		line, _, ended := strings.Cut(output[end:], "\n")
+		if !strings.ContainsAny(strings.TrimSuffix(line, "\r"), "\x1b\r\b") && len(visible([]rune(line))) > 0 {
+			// Plain text after the input means that the program printed it and not the terminal.
 			return output
 		}
-		end = mark
+		if !ended {
+			return ""
+		}
+		return afterMarks(output[end+len(line):])
 	}
-	lineEnd := strings.IndexByte(output[end:], '\n')
+
+	// Line editors redraw long lines in ways that the trace cannot follow.
+	edited, rest, found := strings.Cut(output, editorEndMark)
+	edited = escapeSequence.ReplaceAllString(edited, "")
+	if !found || !strings.Contains(string(visible([]rune(edited))), string(want[:min(4, len(want))])) {
+		return output
+	}
+	if strings.HasSuffix(strings.TrimRight(edited, "\r"), "\n") {
+		return afterMarks(rest)
+	}
+	lineEnd := strings.IndexByte(rest, '\n')
 	if lineEnd < 0 {
 		return ""
 	}
-	return afterMarks(output[end+lineEnd:])
+	return afterMarks(rest[lineEnd:])
 }
 
 func afterMarks(output string) string {
@@ -65,6 +82,7 @@ func traceEcho(output string, want []rune) (int, bool) {
 	var shown []rune
 	count := 0
 	returned := false
+	promptLimit := 0
 	for i := 0; i < len(output); {
 		if output[i] == '\x1b' {
 			sequence := escapePrefix.FindString(output[i:])
@@ -72,6 +90,15 @@ func traceEcho(output string, want []rune) (int, bool) {
 				return len(output), len(output)-i < maxEscapeBytes
 			}
 			i += len(sequence)
+			if columns := cursorLeft.FindStringSubmatch(sequence); columns != nil {
+				distance, _ := strconv.Atoi(columns[1])
+				shown = shown[:max(0, len(shown)-max(1, distance))]
+				count = len(visible(shown))
+			}
+			if sequence == "\x1b[0J" || sequence == "\x1b[J" {
+				// Node prints its prompt and the whole line again.
+				shown, count, promptLimit = nil, 0, maxPromptLength
+			}
 			continue
 		}
 		character, size := utf8.DecodeRuneInString(output[i:])
@@ -100,14 +127,16 @@ func traceEcho(output string, want []rune) (int, bool) {
 			count++
 		}
 		returned = false
-		if count == len(want) && slices.Equal(visible(shown), want) {
-			return i, true
-		}
-		if count > len(want) {
-			return 0, false
+		if count >= len(want) {
+			if text := visible(shown); slices.Equal(text[len(text)-len(want):], want) {
+				return i, true
+			}
+			if count >= len(want)+promptLimit {
+				return 0, false
+			}
 		}
 	}
-	return len(output), slices.Equal(visible(shown), want[:min(count, len(want))])
+	return len(output), promptLimit > 0 || slices.Equal(visible(shown), want[:min(count, len(want))])
 }
 
 func visible(text []rune) []rune {

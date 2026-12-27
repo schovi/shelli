@@ -30,6 +30,12 @@ func TestForOutput_PatternIgnoresEcho(t *testing.T) {
 		"after mark":     {"\x1b[A> echo DONE\r\n\x1b]133;C;cmdline_url=echo%20DONE\x1b\\\x1b[m\rDONE\r\n", true},
 		"open mark":      {"echo DONE\r\n\x1b[m\x1b]133;C;cmdline_url=echo%20DONE", false},
 		"open title":     {"echo DONE\r\n\x1b]0;echo DONE", false},
+		"echo off, same": {"echo DONE result\r\n", true},
+		"other editor":   {"DONE\x1b[?2004l", true},
+		"python":         {"ec\x1b[2D\x1b[31mecho\x1b[0m DONE\x1b[4D\n\r\x1b[?2004l", false},
+		"python result":  {"echo D\\\r\nONE\n\r\x1b[?2004lDONE\r\n", true},
+		"node redraw":    {"echo DO\x1b[1G\x1b[0J> echo DO \x1b[1GNE\r\r\n", false},
+		"node result":    {"echo DO\x1b[1G\x1b[0J> echo DO \x1b[1GNE\r\r\nDONE\r\n", true},
 		"colored result": {"echo DONE\r\n\x1b[31mDONE\x1b[0m", true},
 	} {
 		read := func(start int) (Output, error) { return rangeFixture(test.output, len(test.output), start), nil }

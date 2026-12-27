@@ -28,7 +28,10 @@ type OutputStorage interface {
 	Append(session string, data []byte) error
 	ReadFrom(session string, offset int64) ([]byte, error)
 	ReadAll(session string) ([]byte, error)
+	// Size counts all output since the last Clear. Offsets use the same count, also after a full buffer drops its start.
 	Size(session string) (int64, error)
+	// Buffered counts the output that is still kept.
+	Buffered(session string) (int64, error)
 	Clear(session string) error
 
 	Create(session string, meta *SessionMeta) error

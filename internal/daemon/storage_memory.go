@@ -8,6 +8,7 @@ import (
 type MemoryStorage struct {
 	mu            sync.RWMutex
 	outputs       map[string][]byte
+	dropped       map[string]int64
 	metas         map[string]*SessionMeta
 	maxOutputSize int
 }
@@ -15,6 +16,7 @@ type MemoryStorage struct {
 func NewMemoryStorage(maxOutputSize int) *MemoryStorage {
 	return &MemoryStorage{
 		outputs:       make(map[string][]byte),
+		dropped:       make(map[string]int64),
 		metas:         make(map[string]*SessionMeta),
 		maxOutputSize: maxOutputSize,
 	}
@@ -33,14 +35,7 @@ func (s *MemoryStorage) Append(session string, data []byte) error {
 	if s.maxOutputSize > 0 && len(s.outputs[session]) > s.maxOutputSize {
 		excess := len(s.outputs[session]) - s.maxOutputSize
 		s.outputs[session] = s.outputs[session][excess:]
-		if meta, ok := s.metas[session]; ok {
-			if meta.ReadPos > 0 {
-				meta.ReadPos = max(0, meta.ReadPos-int64(excess))
-			}
-			for k, v := range meta.Cursors {
-				meta.Cursors[k] = max(0, v-int64(excess))
-			}
-		}
+		s.dropped[session] += int64(excess)
 	}
 
 	return nil
@@ -55,6 +50,7 @@ func (s *MemoryStorage) ReadFrom(session string, offset int64) ([]byte, error) {
 		return nil, fmt.Errorf("session %q not found", session)
 	}
 
+	offset = max(0, offset-s.dropped[session])
 	if offset >= int64(len(output)) {
 		return []byte{}, nil
 	}
@@ -80,6 +76,17 @@ func (s *MemoryStorage) Size(session string) (int64, error) {
 	if !exists {
 		return 0, fmt.Errorf("session %q not found", session)
 	}
+	return s.dropped[session] + int64(len(output)), nil
+}
+
+func (s *MemoryStorage) Buffered(session string) (int64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	output, exists := s.outputs[session]
+	if !exists {
+		return 0, fmt.Errorf("session %q not found", session)
+	}
 	return int64(len(output)), nil
 }
 
@@ -92,6 +99,7 @@ func (s *MemoryStorage) Clear(session string) error {
 	}
 
 	s.outputs[session] = []byte{}
+	delete(s.dropped, session)
 	if meta, ok := s.metas[session]; ok {
 		meta.ReadPos = 0
 		meta.Cursors = nil
@@ -117,6 +125,7 @@ func (s *MemoryStorage) Delete(session string) error {
 	defer s.mu.Unlock()
 
 	delete(s.outputs, session)
+	delete(s.dropped, session)
 	delete(s.metas, session)
 	return nil
 }

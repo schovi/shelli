@@ -95,7 +95,7 @@ type CallToolResult struct {
 	Content []ContentBlock `json:"content"`
 	IsError bool           `json:"isError,omitempty"`
 
-	// delivered runs when the response is sure to go out, so a cancelled call does not consume output.
+	// delivered runs after the response went out, so a cancelled or lost call does not consume output.
 	delivered func()
 }
 
@@ -268,13 +268,16 @@ func (s *Server) scheduleToolCall(ctx context.Context, req *Request, calls *tool
 		}
 
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		calls.remove(key, session.Name, call)
-		if callContext.Err() == nil {
-			if result.delivered != nil {
-				result.delivered()
-			}
-			s.writeResponse(Response{JSONRPC: "2.0", ID: req.ID, Result: result})
+		if callContext.Err() != nil {
+			s.mu.Unlock()
+			return
+		}
+		err = s.writeResponse(Response{JSONRPC: "2.0", ID: req.ID, Result: result})
+		s.mu.Unlock()
+		// Other sessions must not wait for the daemon here. The next call for this session waits for call.done.
+		if err == nil && result.delivered != nil {
+			result.delivered()
 		}
 	}()
 }
@@ -336,6 +339,6 @@ func (s *Server) send(resp Response) {
 	s.writeResponse(resp)
 }
 
-func (s *Server) writeResponse(resp Response) {
-	_ = json.NewEncoder(s.writer).Encode(resp)
+func (s *Server) writeResponse(resp Response) error {
+	return json.NewEncoder(s.writer).Encode(resp)
 }
