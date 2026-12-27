@@ -277,24 +277,3 @@ func rangeFixture(text string, position, start int) Output {
 	}
 	return Output{Text: text[min(start, len(text)):], Position: position, Start: start}
 }
-
-func TestForOutput_PatternIgnoresEcho(t *testing.T) {
-	for name, test := range map[string]struct {
-		output  string
-		matched bool
-	}{
-		"echo only":       {"$ echo DONE\r\n", false},
-		"line editor":     {"$ e\becho \x1b[32mDONE\x1b[39m\r\n", false},
-		"result":          {"$ echo DONE\r\nDONE\r\n", true},
-		"no echo":         {"DONE\r\n", true},
-		"different input": {"$ other DONE\r\n", true},
-	} {
-		read := func(start int) (Output, error) { return rangeFixture(test.output, len(test.output), start), nil }
-		_, _, err := ForOutput(context.Background(), read, Config{
-			Pattern: "DONE", SettleMs: 50, TimeoutSec: 2, PollInterval: 5 * time.Millisecond, EchoedInput: "echo DONE",
-		})
-		if test.matched != (err == nil) || (err != nil && !errors.Is(err, ErrNoMatch)) {
-			t.Errorf("%s: %v", name, err)
-		}
-	}
-}

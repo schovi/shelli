@@ -94,6 +94,9 @@ type CallToolParams struct {
 type CallToolResult struct {
 	Content []ContentBlock `json:"content"`
 	IsError bool           `json:"isError,omitempty"`
+
+	// delivered runs when the response is sure to go out, so a cancelled call does not consume output.
+	delivered func()
 }
 
 type ContentBlock struct {
@@ -268,6 +271,9 @@ func (s *Server) scheduleToolCall(ctx context.Context, req *Request, calls *tool
 		defer s.mu.Unlock()
 		calls.remove(key, session.Name, call)
 		if callContext.Err() == nil {
+			if result.delivered != nil {
+				result.delivered()
+			}
 			s.writeResponse(Response{JSONRPC: "2.0", ID: req.ID, Result: result})
 		}
 	}()

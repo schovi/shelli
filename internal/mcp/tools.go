@@ -304,7 +304,8 @@ func (r *ToolRegistry) callSend(ctx context.Context, args json.RawMessage) (*Cal
 func (r *ToolRegistry) exec(ctx context.Context, name string, options daemon.ExecOptions, args OutputArgs, settleMs int) (*CallToolResult, error) {
 	options.WaitPattern = args.WaitPattern
 	options.TimeoutSec = args.TimeoutSec
-	options.AdvanceRead = true
+	options.AllowNoOutput = true
+	options.Unread = true
 	if args.WaitPattern == "" {
 		options.WaitPrompt = true
 		options.SettleMs = settleMs
@@ -316,14 +317,14 @@ func (r *ToolRegistry) exec(ctx context.Context, name string, options daemon.Exe
 	if result == nil {
 		return nil, err
 	}
-	response, err := r.outputResult(name, result.Output, args, err)
+	response, err := r.outputResult(name, "", result.Output, result.Position, args, err)
 	if response != nil && result.ExitCode != nil {
 		response.Content = append(response.Content, ContentBlock{Type: "text", Text: fmt.Sprintf("[the program ended with exit code %d]", *result.ExitCode)})
 	}
 	return response, err
 }
 
-func (r *ToolRegistry) outputResult(name, output string, args OutputArgs, waitErr error) (*CallToolResult, error) {
+func (r *ToolRegistry) outputResult(name, cursor, output string, end int, args OutputArgs, waitErr error) (*CallToolResult, error) {
 	if output == "" {
 		if waitErr != nil && !errors.Is(waitErr, wait.ErrTimeout) && !errors.Is(waitErr, wait.ErrNoPrompt) && !errors.Is(waitErr, wait.ErrNoMatch) {
 			return nil, waitErr
@@ -335,7 +336,12 @@ func (r *ToolRegistry) outputResult(name, output string, args OutputArgs, waitEr
 			}
 		}
 	}
-	return args.result(output, waitErr), nil
+	result := args.result(output, waitErr)
+	result.delivered = func() {
+		// Without this step the next read only repeats output.
+		_ = r.client.MarkRead(name, cursor, end)
+	}
+	return result, nil
 }
 
 type ReadArgs struct {
@@ -406,24 +412,35 @@ func (r *ToolRegistry) callRead(ctx context.Context, args json.RawMessage) (*Cal
 		if err != nil {
 			return nil, err
 		}
-		output, _, err := r.client.WaitRead(ctx, a.Name, a.Cursor, daemon.WaitOptions{
-			WaitPattern: a.WaitPattern, SettleMs: settleMs, WaitPrompt: a.WaitPattern == "", TimeoutSec: timeoutSec, AllowNoOutput: tui,
+		output, end, err := r.client.WaitRead(ctx, a.Name, a.Cursor, daemon.WaitOptions{
+			WaitPattern: a.WaitPattern, SettleMs: settleMs, WaitPrompt: a.WaitPattern == "", TimeoutSec: timeoutSec, AllowNoOutput: tui, Unread: true,
 		})
 		if a.Head > 0 || a.Tail > 0 {
 			output = daemon.LimitLines(output, a.Head, a.Tail)
 		}
-		return r.outputResult(a.Name, output, a.OutputArgs, err)
+		return r.outputResult(a.Name, a.Cursor, output, end, a.OutputArgs, err)
 	}
 
-	mode := daemon.ReadModeNew
-	if a.All || a.Head > 0 || a.Tail > 0 {
-		mode = daemon.ReadModeAll
+	if a.Head > 0 || a.Tail > 0 {
+		output, _, err := r.client.ReadWithCursor(a.Name, daemon.ReadModeAll, a.Cursor, a.Head, a.Tail)
+		if err != nil {
+			return nil, err
+		}
+		return a.result(output, nil), nil
 	}
-	output, _, err := r.client.ReadWithCursor(a.Name, mode, a.Cursor, a.Head, a.Tail)
+
+	var output string
+	var end int
+	var err error
+	if a.All {
+		output, end, err = r.client.ReadWithCursor(a.Name, daemon.ReadModeAll, a.Cursor, 0, 0)
+	} else {
+		output, end, err = r.client.Unread(ctx, a.Name, a.Cursor)
+	}
 	if err != nil {
 		return nil, err
 	}
-	return r.outputResult(a.Name, output, a.OutputArgs, nil)
+	return r.outputResult(a.Name, a.Cursor, output, end, a.OutputArgs, nil)
 }
 
 type ListArgs struct {

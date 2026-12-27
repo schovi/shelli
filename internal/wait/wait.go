@@ -7,8 +7,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-
-	"github.com/schovi/shelli/internal/vterm"
 )
 
 const DefaultPollInterval = 50 * time.Millisecond
@@ -46,7 +44,7 @@ type Config struct {
 	SizeFunc      SizeFunc
 	// AllowNoOutput lets SettleMs end a wait in which nothing arrived.
 	AllowNoOutput bool
-	// EchoedInput keeps Pattern from matching the typed command that the terminal shows.
+	// EchoedInput is a typed line. Pattern does not match its echo.
 	EchoedInput string
 }
 
@@ -92,7 +90,7 @@ func ForOutput(ctx context.Context, read ReadFunc, cfg Config) (string, int, err
 			}
 			output = next
 
-			if pattern != nil && output.Position > output.Start && matches(pattern, withoutEcho(output.Text, cfg.EchoedInput)) {
+			if pattern != nil && output.Position > output.Start && matches(pattern, afterEcho(output.Text, cfg.EchoedInput)) {
 				return output.Text, output.Position, nil
 			}
 			if output.Stopped {
@@ -144,18 +142,6 @@ func ForOutput(ctx context.Context, read ReadFunc, cfg Config) (string, int, err
 	default:
 		return output.Text, output.Position, fmt.Errorf("%w waiting for output to settle", ErrTimeout)
 	}
-}
-
-func withoutEcho(output, input string) string {
-	if strings.TrimSpace(input) == "" {
-		return output
-	}
-	line, _, _ := strings.Cut(output, "\n")
-	line = strings.TrimSuffix(line, "\r")
-	if strings.Contains(vterm.StripDefault(line), strings.TrimSpace(input)) {
-		return output[len(line):]
-	}
-	return output
 }
 
 func matches(pattern *regexp.Regexp, output string) bool {

@@ -380,7 +380,7 @@ func TestStripOverwrittenLines(t *testing.T) {
 	for name, test := range map[string]struct{ input, want string }{
 		"progress":      {"  0%\r 50%\r100%\r\ndone\r\n", "100%\ndone\n"},
 		"shorter text":  {"downloading\rok\x1b[K\n", "ok\n"},
-		"erase line":    {"downloading\r\x1b[2Kok\n", "ok         \n"},
+		"erase line":    {"downloading\r\x1b[2Kok\n", "ok\n"},
 		"backspace":     {"c\bcat file\n", "cat file\n"},
 		"color":         {"\x1b[31mred\x1b[0m\r\x1b[32mtan\x1b[0m\n", "tan\n"},
 		"long line":     {"x\r" + strings.Repeat("a", 500) + "\n", strings.Repeat("a", 500) + "\n"},

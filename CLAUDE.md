@@ -54,6 +54,7 @@ shelli provides persistent interactive shell sessions via PTY-backed processes m
   - `screen.go`: `Screen` wraps a thread-safe VT emulator with atomic version counter and terminal query response bridge. Used for TUI sessions (replaces raw byte storage + frame detection + terminal responder).
   - `query.go`: Answers terminal queries (device attributes, cursor position) for sessions without a live screen. Programs such as fish block on them at startup.
   - `strip.go`: ANSI escape code removal. Detects cursor positioning sequences and uses a temporary VT emulator for correct rendering; falls back to fast regex stripping for simple output.
+  - `overwrite.go`: Rebuilds lines that go back with a carriage return, backspace or erase. A test compares it with the emulator on random input.
 - `escape/`: Escape sequence interpretation for raw mode
 
 ### Data Flow
@@ -93,7 +94,8 @@ CLI and MCP use the same daemon client for waits. The client can still poll olde
 - **Snapshot read**: `--snapshot` triggers a resize cycle (SIGWINCH) to force a full TUI redraw, waits for the emulator version to settle, then reads `screen.String()` (plain text). No storage clearing or frame detection needed.
 - **Per-consumer cursors**: Optional `cursor` parameter on read operations. Each named cursor tracks its own read position (byte offset for non-TUI, version counter for TUI), allowing multiple consumers to tail the same session independently. Without a cursor, the global `ReadPos` is used (backward compatible).
 - **MCP waits**: `exec` and `send` return at a prompt, or after a silence with a note. `wait.Config` combines `SettleMs` with `WaitPrompt` or `Pattern` for this. CLI flags stay exclusive
-- **Echoed input**: A pattern does not match the typed command that the terminal echoes
+- **Echoed input**: A pattern does not match the typed command that the terminal echoes. `wait/echo.go` traces the echo, and uses the marks of line editors and shell integrations when they redraw it
+- **MCP read position**: Every MCP call returns all output that the agent has not seen. The position moves only when the response goes out (`CallToolResult.delivered`), so a cancelled call loses nothing
 - **Keys in TUI sessions**: The daemon rewrites arrow, Home and End keys when the app set application cursor mode, and sends Enter as a carriage return
 - **Wait positions**: The daemon records the output position before each input. A blocking read starts at the later of that position and its read cursor. Prompt waits start at the last input.
 - **Size endpoint**: The `size` action returns the buffer byte count or TUI version and session state. Waits fetch output when the position changes or the session stops.

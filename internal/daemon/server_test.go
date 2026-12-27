@@ -733,8 +733,11 @@ func TestExecReturnsAtPromptOrSilence(t *testing.T) {
 	waitForOutput(t, client, "shell", "ready$ ")
 	exec := func(input string, settleMs int) (string, error) {
 		t.Helper()
-		result, err := client.Exec(context.Background(), "shell", ExecOptions{Input: input, WaitPrompt: true, SettleMs: settleMs, AdvanceRead: true})
+		result, err := client.Exec(context.Background(), "shell", ExecOptions{Input: input, WaitPrompt: true, SettleMs: settleMs, AllowNoOutput: true, Unread: true})
 		if result == nil {
+			t.Fatal(err)
+		}
+		if err := client.MarkRead("shell", "", result.Position); err != nil {
 			t.Fatal(err)
 		}
 		return result.Output, err
@@ -770,8 +773,11 @@ func TestKeysReturnTheResult(t *testing.T) {
 	waitForOutput(t, client, "shell", "ready$ ")
 	send := func(keys ...string) (string, error) {
 		t.Helper()
-		result, err := client.Exec(context.Background(), "shell", ExecOptions{Keys: keys, WaitPrompt: true, SettleMs: 400, AdvanceRead: true})
+		result, err := client.Exec(context.Background(), "shell", ExecOptions{Keys: keys, WaitPrompt: true, SettleMs: 400, AllowNoOutput: true, Unread: true})
 		if result == nil {
+			t.Fatal(err)
+		}
+		if err := client.MarkRead("shell", "", result.Position); err != nil {
 			t.Fatal(err)
 		}
 		return result.Output, err
@@ -803,5 +809,47 @@ func TestFullScreenKeysMatchTerminal(t *testing.T) {
 	result, err := client.Exec(context.Background(), "keys", ExecOptions{Input: "", WaitPattern: "1b.*4f.*42.*0d", TimeoutSec: 3})
 	if err != nil {
 		t.Fatalf("down arrow and Enter: %+v, %v", result, err)
+	}
+}
+
+func TestUnreadOutputIsReturnedOnce(t *testing.T) {
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	ctx := context.Background()
+	if _, err := client.Create("shell", CreateOptions{Command: "sh", Env: []string{"PS1=ready$ "}}); err != nil {
+		t.Fatal(err)
+	}
+	waitForOutput(t, client, "shell", "ready$ ")
+	exec := func(input string) *ExecResult {
+		t.Helper()
+		result, err := client.Exec(ctx, "shell", ExecOptions{Input: input, WaitPrompt: true, SettleMs: 3000, Unread: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	first := exec("(sleep 0.4; echo back$((1+1))ground) &")
+	if err := client.MarkRead("shell", "", first.Position); err != nil {
+		t.Fatal(err)
+	}
+	waitForOutput(t, client, "shell", "back2ground")
+	second := exec("echo next")
+	if !strings.HasPrefix(second.Output, "back2ground") || !strings.Contains(second.Output, "\nnext") {
+		t.Errorf("exec hides or repeats older output: %q", second.Output)
+	}
+
+	// Nothing counts as read before MarkRead, as after a cancelled call.
+	if output, _, err := client.Unread(ctx, "shell", ""); err != nil || output != second.Output {
+		t.Errorf("unread: %q, %v", output, err)
+	}
+	if err := client.MarkRead("shell", "", second.Position); err != nil {
+		t.Fatal(err)
+	}
+	if output, _, err := client.Unread(ctx, "shell", ""); err != nil || output != "" {
+		t.Errorf("repeated: %q, %v", output, err)
+	}
+	output, _, err := client.WaitRead(ctx, "shell", "other", WaitOptions{WaitPattern: "next", TimeoutSec: 1, Unread: true})
+	if err != nil || !strings.Contains(output, "back2ground") || !strings.Contains(output, "next") {
+		t.Errorf("other cursor: %q, %v", output, err)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/schovi/shelli/internal/wait"
@@ -55,21 +56,24 @@ type WaitOptions struct {
 	TimeoutSec  int
 	// AllowNoOutput ends the wait after SettleMs even if nothing changed.
 	AllowNoOutput bool
+	// Unread also returns older output after the read position, and leaves that position to MarkRead.
+	Unread bool
 
 	echoedInput string
 }
 
 type ExecOptions struct {
 	Input string
-	// Keys replaces Input. Each item is one write without a newline, and output is optional.
+	// Keys replaces Input. Each item is one write without a newline.
 	Keys        []string
 	SettleMs    int
 	WaitPattern string
 	WaitPrompt  bool
 	TimeoutSec  int
 	SettleSet   bool
-	// AdvanceRead makes later reads skip the returned output.
-	AdvanceRead bool
+	// AllowNoOutput and Unread work as in WaitOptions.
+	AllowNoOutput bool
+	Unread        bool
 }
 
 type ExecResult struct {
@@ -81,7 +85,7 @@ type ExecResult struct {
 }
 
 func (c *Client) Exec(ctx context.Context, name string, opts ExecOptions) (*ExecResult, error) {
-	position, err := c.size(ctx, name, "", "")
+	position, err := c.size(ctx, name, readModeFrom, "")
 	if err != nil {
 		return nil, err
 	}
@@ -119,16 +123,22 @@ func (c *Client) Exec(ctx context.Context, name string, opts ExecOptions) (*Exec
 		timeoutSec = 10
 	}
 
+	typed := strings.Join(writes, "")
+	if position.tuiMode || (!newline && !strings.ContainsAny(typed, "\r\n")) {
+		typed = ""
+	}
+
 	output, end, exitCode, err := c.waitForOutput(ctx, name, start, WaitOptions{
 		WaitPattern: opts.WaitPattern, SettleMs: settleMs, WaitPrompt: opts.WaitPrompt, TimeoutSec: timeoutSec,
-		AllowNoOutput: len(opts.Keys) > 0, echoedInput: opts.Input,
+		AllowNoOutput: opts.AllowNoOutput, echoedInput: typed,
 	})
 	if exitCode != nil && errors.Is(err, wait.ErrSessionExited) {
 		err = fmt.Errorf("%w (exit code %d)", err, *exitCode)
 	}
-	if opts.AdvanceRead && position.supportsRange && output != "" && ctx.Err() == nil {
-		if advanceErr := c.advanceRead(name, "", end); advanceErr != nil {
-			return nil, advanceErr
+	if opts.Unread {
+		var readErr error
+		if output, end, readErr = c.includeUnread(ctx, name, position, start, output, end); readErr != nil {
+			return nil, readErr
 		}
 	}
 	return &ExecResult{Input: opts.Input, Output: output, Position: end, ExitCode: exitCode}, err
@@ -151,14 +161,21 @@ func (c *Client) WaitRead(ctx context.Context, name, cursor string, opts WaitOpt
 		start = max(position.read, position.lastInput)
 	}
 	output, end, _, waitErr := c.waitForOutput(ctx, name, start, opts)
-	if waitErr != nil && !errors.Is(waitErr, wait.ErrNoPrompt) && !errors.Is(waitErr, wait.ErrNoMatch) {
-		return output, end, waitErr
-	}
 	if err := ctx.Err(); err != nil {
 		return output, end, err
 	}
+	if opts.Unread && position.supportsRange {
+		output, end, err = c.includeUnread(ctx, name, position, start, output, end)
+		if err != nil {
+			return "", 0, err
+		}
+		return output, end, waitErr
+	}
+	if waitErr != nil && !errors.Is(waitErr, wait.ErrNoPrompt) && !errors.Is(waitErr, wait.ErrNoMatch) {
+		return output, end, waitErr
+	}
 	if position.supportsRange {
-		if err := c.advanceRead(name, cursor, end); err != nil {
+		if err := c.MarkRead(name, cursor, end); err != nil {
 			return "", 0, err
 		}
 	} else if _, _, err := c.ReadWithCursor(name, ReadModeNew, cursor, 0, 0); err != nil {
@@ -167,7 +184,29 @@ func (c *Client) WaitRead(ctx context.Context, name, cursor string, opts WaitOpt
 	return output, end, waitErr
 }
 
-func (c *Client) advanceRead(name, cursor string, end int) error {
+// Unread returns the output after a read position and does not move that position.
+func (c *Client) Unread(ctx context.Context, name, cursor string) (string, int, error) {
+	position, err := c.size(ctx, name, readModeFrom, cursor)
+	if err != nil {
+		return "", 0, err
+	}
+	if !position.supportsRange {
+		return c.ReadWithCursor(name, ReadModeNew, cursor, 0, 0)
+	}
+	output, _, err := c.readFrom(ctx, name, position.read, false)
+	return output.Text, output.Position, err
+}
+
+func (c *Client) includeUnread(ctx context.Context, name string, position outputPosition, start int, output string, end int) (string, int, error) {
+	if position.tuiMode || !position.supportsRange || position.read >= start {
+		return output, end, nil
+	}
+	unread, _, err := c.readFrom(ctx, name, position.read, false)
+	return unread.Text, unread.Position, err
+}
+
+// MarkRead makes later reads with the cursor start at end. It never moves back.
+func (c *Client) MarkRead(name, cursor string, end int) error {
 	response, err := c.send(Request{Action: "read", Name: name, Mode: readModeAdvance, Cursor: cursor, StartPosition: int64(end)})
 	if err != nil {
 		return fmt.Errorf("advance read position: %w", err)

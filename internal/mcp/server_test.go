@@ -305,3 +305,38 @@ func (lines responseLines) Write(data []byte) (int, error) {
 	lines <- string(data)
 	return len(data), nil
 }
+
+func TestCancelledCallKeepsOutputUnread(t *testing.T) {
+	tools := &ToolRegistry{}
+	input, writer := io.Pipe()
+	defer writer.Close()
+	started := make(chan struct{})
+	delivered := make(chan string, 2)
+	result := func(name string) *CallToolResult {
+		return &CallToolResult{delivered: func() { delivered <- name }}
+	}
+	tools.register("slow", "", nil, func(ctx context.Context, _ json.RawMessage) (*CallToolResult, error) {
+		close(started)
+		<-ctx.Done()
+		return result("slow"), nil
+	})
+	tools.register("fast", "", nil, func(context.Context, json.RawMessage) (*CallToolResult, error) {
+		return result("fast"), nil
+	})
+	output := make(responseLines, 2)
+	server := &Server{reader: bufio.NewReader(input), writer: output, tools: tools}
+	done := make(chan error, 1)
+	go func() { done <- server.Run() }()
+	_, _ = io.WriteString(writer, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow","arguments":{"name":"one"}}}`+"\n")
+	<-started
+	_, _ = io.WriteString(writer, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fast","arguments":{"name":"one"}}}
+`)
+	_ = writer.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(delivered) != 1 || <-delivered != "fast" || len(output) != 1 {
+		t.Fatal("a cancelled call consumed output or answered")
+	}
+}

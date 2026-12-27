@@ -94,7 +94,7 @@ Once connected, Claude can call these operations:
 
 `exec` and `send` return when the prompt is back. Without a prompt they return after `settle_ms` of silence (2000 for `exec`, 500 for `send`) and say so, because the program may still run or wait for an answer. Raise `settle_ms` for slow, quiet commands, or set `wait_pattern` to wait for a regex. `read` waits only when you set one of them.
 
-Results are plain text without colors. Output over 50,000 bytes loses its middle: use `search`, `head`, `tail`, or a larger `max_output_bytes`. `search` returns up to 200 matches.
+A result holds all output that the agent has not seen yet, also from background jobs. Results are plain text without colors. Output over 50,000 bytes loses its middle: use `search`, `head`, `tail`, or a larger `max_output_bytes`. `search` returns up to 200 matches.
 
 Calls for one session run in order. Calls for different sessions run in parallel.
 
