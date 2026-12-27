@@ -111,3 +111,21 @@ func TestScreen_RenderContainsANSI(t *testing.T) {
 		t.Errorf("Render() = %q, want to contain 'red text'", rendered)
 	}
 }
+
+func TestEncodeKeysFollowsCursorKeyMode(t *testing.T) {
+	screen := New(80, 24)
+	defer screen.Close()
+	keys := []byte("\x1b[A\x1b[B\x1b[31m\x1b[3~x")
+	for _, step := range []struct{ output, want string }{
+		{"", "\x1b[A\x1b[B\x1b[31m\x1b[3~x"},
+		{"\x1b[?1h", "\x1bOA\x1bOB\x1b[31m\x1b[3~x"},
+		{"\x1b[?1l", "\x1b[A\x1b[B\x1b[31m\x1b[3~x"},
+	} {
+		if _, err := screen.Write([]byte(step.output)); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(screen.EncodeKeys(keys)); got != step.want {
+			t.Errorf("after %q: got %q, want %q", step.output, got, step.want)
+		}
+	}
+}

@@ -24,6 +24,12 @@ func (c *Client) Size(name string) (int, error) {
 	return position.size, err
 }
 
+// IsTUI reports if the session keeps a screen and not a log.
+func (c *Client) IsTUI(name string) (bool, error) {
+	position, err := c.size(context.Background(), name, "", "")
+	return position.tuiMode, err
+}
+
 func (c *Client) size(ctx context.Context, name, mode, cursor string) (outputPosition, error) {
 	data, err := c.waitRequest(ctx, Request{Action: "size", Name: name, Mode: mode, Cursor: cursor})
 	if err != nil {
@@ -47,21 +53,31 @@ type WaitOptions struct {
 	SettleMs    int
 	WaitPrompt  bool
 	TimeoutSec  int
+	// AllowNoOutput ends the wait after SettleMs even if nothing changed.
+	AllowNoOutput bool
+
+	echoedInput string
 }
 
 type ExecOptions struct {
-	Input       string
+	Input string
+	// Keys replaces Input. Each item is one write without a newline, and output is optional.
+	Keys        []string
 	SettleMs    int
 	WaitPattern string
 	WaitPrompt  bool
 	TimeoutSec  int
 	SettleSet   bool
+	// AdvanceRead makes later reads skip the returned output.
+	AdvanceRead bool
 }
 
 type ExecResult struct {
 	Input    string
 	Output   string
 	Position int
+	// ExitCode is set when the program ended during the wait.
+	ExitCode *int
 }
 
 func (c *Client) Exec(ctx context.Context, name string, opts ExecOptions) (*ExecResult, error) {
@@ -69,21 +85,28 @@ func (c *Client) Exec(ctx context.Context, name string, opts ExecOptions) (*Exec
 	if err != nil {
 		return nil, err
 	}
-	if err := position.checkPromptWait(opts.WaitPrompt); err != nil {
+	opts.WaitPrompt, err = position.usePromptWait(opts.WaitPrompt, opts.SettleMs)
+	if err != nil {
 		return nil, err
 	}
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	response, err := c.sendInput(name, opts.Input, true)
-	if err != nil {
-		return nil, err
+	writes, newline := opts.Keys, false
+	if len(writes) == 0 {
+		writes, newline = []string{opts.Input}, true
 	}
 	start := position.size
-	if data, ok := response.Data.(map[string]any); ok {
-		if sentAt, ok := data["start_position"].(float64); ok {
-			start = int(sentAt)
+	for i, write := range writes {
+		response, err := c.sendInput(name, write, newline)
+		if err != nil {
+			return nil, err
+		}
+		if data, ok := response.Data.(map[string]any); ok && i == 0 {
+			if sentAt, ok := data["start_position"].(float64); ok {
+				start = int(sentAt)
+			}
 		}
 	}
 
@@ -98,11 +121,17 @@ func (c *Client) Exec(ctx context.Context, name string, opts ExecOptions) (*Exec
 
 	output, end, exitCode, err := c.waitForOutput(ctx, name, start, WaitOptions{
 		WaitPattern: opts.WaitPattern, SettleMs: settleMs, WaitPrompt: opts.WaitPrompt, TimeoutSec: timeoutSec,
+		AllowNoOutput: len(opts.Keys) > 0, echoedInput: opts.Input,
 	})
 	if exitCode != nil && errors.Is(err, wait.ErrSessionExited) {
 		err = fmt.Errorf("%w (exit code %d)", err, *exitCode)
 	}
-	return &ExecResult{Input: opts.Input, Output: output, Position: end}, err
+	if opts.AdvanceRead && position.supportsRange && output != "" && ctx.Err() == nil {
+		if advanceErr := c.advanceRead(name, "", end); advanceErr != nil {
+			return nil, advanceErr
+		}
+	}
+	return &ExecResult{Input: opts.Input, Output: output, Position: end, ExitCode: exitCode}, err
 }
 
 func (c *Client) WaitRead(ctx context.Context, name, cursor string, opts WaitOptions) (string, int, error) {
@@ -110,48 +139,57 @@ func (c *Client) WaitRead(ctx context.Context, name, cursor string, opts WaitOpt
 	if err != nil {
 		return "", 0, err
 	}
-	if err := position.checkPromptWait(opts.WaitPrompt); err != nil {
+	opts.WaitPrompt, err = position.usePromptWait(opts.WaitPrompt, opts.SettleMs)
+	if err != nil {
 		return "", 0, err
 	}
 	start := position.size
 	switch {
-	case opts.WaitPrompt:
+	case opts.WaitPrompt && opts.SettleMs == 0:
 		start = position.lastInput
 	case position.supportsRange:
 		start = max(position.read, position.lastInput)
 	}
-	output, end, _, err := c.waitForOutput(ctx, name, start, opts)
-	if err != nil {
-		return output, end, err
+	output, end, _, waitErr := c.waitForOutput(ctx, name, start, opts)
+	if waitErr != nil && !errors.Is(waitErr, wait.ErrNoPrompt) && !errors.Is(waitErr, wait.ErrNoMatch) {
+		return output, end, waitErr
 	}
 	if err := ctx.Err(); err != nil {
 		return output, end, err
 	}
 	if position.supportsRange {
-		response, err := c.send(Request{Action: "read", Name: name, Mode: readModeAdvance, Cursor: cursor, StartPosition: int64(end)})
-		if err != nil {
-			return "", 0, fmt.Errorf("advance read position: %w", err)
-		}
-		if !response.Success {
-			return "", 0, fmt.Errorf("advance read position: %s", response.Error)
+		if err := c.advanceRead(name, cursor, end); err != nil {
+			return "", 0, err
 		}
 	} else if _, _, err := c.ReadWithCursor(name, ReadModeNew, cursor, 0, 0); err != nil {
 		return "", 0, fmt.Errorf("advance read position: %w", err)
 	}
-	return output, end, nil
+	return output, end, waitErr
 }
 
-func (position outputPosition) checkPromptWait(enabled bool) error {
-	if !enabled {
-		return nil
+func (c *Client) advanceRead(name, cursor string, end int) error {
+	response, err := c.send(Request{Action: "read", Name: name, Mode: readModeAdvance, Cursor: cursor, StartPosition: int64(end)})
+	if err != nil {
+		return fmt.Errorf("advance read position: %w", err)
 	}
-	if position.tuiMode {
-		return fmt.Errorf("prompt waits are not supported for TUI sessions")
-	}
-	if !position.supportsRange {
-		return fmt.Errorf("prompt waits require a daemon with prompt support")
+	if !response.Success {
+		return fmt.Errorf("advance read position: %s", response.Error)
 	}
 	return nil
+}
+
+// usePromptWait falls back to silence alone when the session cannot detect prompts and a settle time is set.
+func (position outputPosition) usePromptWait(enabled bool, settleMs int) (bool, error) {
+	if !enabled || (!position.tuiMode && position.supportsRange) {
+		return enabled, nil
+	}
+	if settleMs > 0 {
+		return false, nil
+	}
+	if position.tuiMode {
+		return false, fmt.Errorf("prompt waits are not supported for TUI sessions")
+	}
+	return false, fmt.Errorf("prompt waits require a daemon with prompt support")
 }
 
 func (c *Client) waitForOutput(ctx context.Context, name string, start int, opts WaitOptions) (string, int, *int, error) {
@@ -162,7 +200,8 @@ func (c *Client) waitForOutput(ctx context.Context, name string, start int, opts
 		return output, err
 	}, wait.Config{
 		Pattern: opts.WaitPattern, SettleMs: opts.SettleMs, WaitPrompt: opts.WaitPrompt,
-		TimeoutSec: opts.TimeoutSec, StartPosition: start,
+		TimeoutSec: opts.TimeoutSec, StartPosition: start, AllowNoOutput: opts.AllowNoOutput,
+		EchoedInput: opts.echoedInput,
 		SizeFunc: func() (int, bool, error) {
 			position, err := c.size(ctx, name, "", "")
 			return position.size, position.stopped, err

@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/schovi/shelli/internal/wait"
 )
 
 func socketTestDir(t *testing.T) string {
@@ -718,5 +721,87 @@ func TestWaitSettleUsesTimeSinceOutput(t *testing.T) {
 		if err != nil || !strings.Contains(output, "READY") || time.Since(started) > 500*time.Millisecond {
 			t.Errorf("%s settled after %v: output = %q, error = %v", name, time.Since(started), output, err)
 		}
+	}
+}
+
+func TestExecReturnsAtPromptOrSilence(t *testing.T) {
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	if _, err := client.Create("shell", CreateOptions{Command: "sh", Env: []string{"PS1=ready$ "}}); err != nil {
+		t.Fatal(err)
+	}
+	waitForOutput(t, client, "shell", "ready$ ")
+	exec := func(input string, settleMs int) (string, error) {
+		t.Helper()
+		result, err := client.Exec(context.Background(), "shell", ExecOptions{Input: input, WaitPrompt: true, SettleMs: settleMs, AdvanceRead: true})
+		if result == nil {
+			t.Fatal(err)
+		}
+		return result.Output, err
+	}
+
+	if output, err := exec("sleep 0.6; echo $((40+2))", 5000); err != nil || !strings.Contains(output, "42") {
+		t.Fatalf("prompt: %q, %v", output, err)
+	}
+	if output, _, err := client.Read("shell", ReadModeNew, 0, 0); err != nil || output != "" {
+		t.Fatalf("read repeats exec output: %q, %v", output, err)
+	}
+	if output, err := exec("sleep 1; echo $((50+5))", 400); !errors.Is(err, wait.ErrNoPrompt) || strings.Contains(output, "55") {
+		t.Fatalf("silence: %q, %v", output, err)
+	}
+	if output, _, err := client.WaitRead(context.Background(), "shell", "", WaitOptions{WaitPrompt: true, SettleMs: 5000, TimeoutSec: 5}); err != nil || !strings.Contains(output, "55") || strings.Contains(output, "sleep") {
+		t.Fatalf("rest: %q, %v", output, err)
+	}
+
+	if _, err := client.Create("screen", CreateOptions{Command: "cat", TUIMode: true}); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := client.Exec(context.Background(), "screen", ExecOptions{Input: "typed", WaitPrompt: true, SettleMs: 200}); err != nil || !strings.Contains(result.Output, "typed") {
+		t.Fatalf("full-screen session: %+v, %v", result, err)
+	}
+}
+
+func TestKeysReturnTheResult(t *testing.T) {
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	if _, err := client.Create("shell", CreateOptions{Command: "sh", Env: []string{"PS1=ready$ "}}); err != nil {
+		t.Fatal(err)
+	}
+	waitForOutput(t, client, "shell", "ready$ ")
+	send := func(keys ...string) (string, error) {
+		t.Helper()
+		result, err := client.Exec(context.Background(), "shell", ExecOptions{Keys: keys, WaitPrompt: true, SettleMs: 400, AdvanceRead: true})
+		if result == nil {
+			t.Fatal(err)
+		}
+		return result.Output, err
+	}
+	if output, err := send("echo $((40+", "2))", "\r"); err != nil || !strings.Contains(output, "echo") || !strings.Contains(output, "42") {
+		t.Errorf("writes: %q, %v", output, err)
+	}
+
+	// A key without output ends after the silence, not at the timeout.
+	if _, err := send("stty -echo\r"); err != nil {
+		t.Error(err)
+	}
+	began := time.Now()
+	if output, err := send("x"); output != "" || !errors.Is(err, wait.ErrNoPrompt) || time.Since(began) > 3*time.Second {
+		t.Errorf("silent key: %q, %v after %s", output, err, time.Since(began))
+	}
+}
+
+func TestFullScreenKeysMatchTerminal(t *testing.T) {
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	if _, err := client.Create("keys", CreateOptions{Command: `sh -c "stty raw -echo; printf '\033[?1hgo'; dd bs=1 count=4 2>/dev/null | od -An -tx1; sleep 5"`, TUIMode: true}); err != nil {
+		t.Fatal(err)
+	}
+	waitForOutput(t, client, "keys", "go")
+	if err := client.Send("keys", "\x1b[B", false); err != nil {
+		t.Fatal(err)
+	}
+	result, err := client.Exec(context.Background(), "keys", ExecOptions{Input: "", WaitPattern: "1b.*4f.*42.*0d", TimeoutSec: 3})
+	if err != nil {
+		t.Fatalf("down arrow and Enter: %+v, %v", result, err)
 	}
 }

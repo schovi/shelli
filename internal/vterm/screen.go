@@ -2,12 +2,16 @@ package vterm
 
 import (
 	"io"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/vt"
 )
+
+var cursorKey = regexp.MustCompile(`\x1b\[([ABCDHF])`)
 
 // Screen wraps a thread-safe VT emulator for TUI session handling.
 // It replaces FrameDetector + TerminalResponder + raw byte storage for TUI sessions.
@@ -15,6 +19,8 @@ import (
 type Screen struct {
 	emu     *vt.SafeEmulator
 	version atomic.Uint64
+
+	applicationCursorKeys atomic.Bool
 
 	// Response bridge: internal goroutine reads from emu.Read() and writes
 	// to respPW. ReadResponses reads from respPR. This avoids a data race
@@ -33,6 +39,18 @@ func New(cols, rows int) *Screen {
 		respPW:     pw,
 		bridgeDone: make(chan struct{}),
 	}
+	s.emu.SetCallbacks(vt.Callbacks{
+		EnableMode: func(mode ansi.Mode) {
+			if mode == ansi.ModeCursorKeys {
+				s.applicationCursorKeys.Store(true)
+			}
+		},
+		DisableMode: func(mode ansi.Mode) {
+			if mode == ansi.ModeCursorKeys {
+				s.applicationCursorKeys.Store(false)
+			}
+		},
+	})
 	go s.bridgeResponses()
 	return s
 }
@@ -43,6 +61,14 @@ func (s *Screen) Write(p []byte) (int, error) {
 		s.version.Add(1)
 	}
 	return n, err
+}
+
+// EncodeKeys gives arrow, Home and End keys the codes that the program asked for, as a real terminal does.
+func (s *Screen) EncodeKeys(input []byte) []byte {
+	if !s.applicationCursorKeys.Load() {
+		return input
+	}
+	return cursorKey.ReplaceAll(input, []byte("\x1bO$1"))
 }
 
 // String returns plain text screen content with \r\n normalized to \n

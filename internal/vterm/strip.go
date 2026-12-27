@@ -27,6 +27,45 @@ var cursorAnyPattern = regexp.MustCompile(`\x1b\[\d*;?\d*[HFfGdABCD]`)
 // loneNewline matches \n not preceded by \r (standalone line feeds).
 var loneNewline = regexp.MustCompile(`(?:^|[^\r])\n`)
 
+// overwritePattern matches text that goes back in its line, such as a progress bar.
+var overwritePattern = regexp.MustCompile(`\x08|\r[^\r\n]`)
+
+var lineToken = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|(?s:.)`)
+
+// overwriteLines keeps the text that a terminal shows after backspaces, carriage returns and line erases.
+func overwriteLines(s string) string {
+	var result strings.Builder
+	var line []string
+	column := 0
+	for _, token := range lineToken.FindAllString(s, -1) {
+		switch {
+		case token == "\n":
+			result.WriteString(strings.Join(line, ""))
+			result.WriteByte('\n')
+			line, column = line[:0], 0
+		case token == "\r":
+			column = 0
+		case token == "\b":
+			column = max(0, column-1)
+		case token == "\x1b[K" || token == "\x1b[0K":
+			line = line[:min(column, len(line))]
+		case token == "\x1b[2K":
+			for i := range line {
+				line[i] = " "
+			}
+		case len(token) > 1 && token[0] == '\x1b':
+		default:
+			for len(line) <= column {
+				line = append(line, " ")
+			}
+			line[column] = token
+			column++
+		}
+	}
+	result.WriteString(strings.Join(line, ""))
+	return result.String()
+}
+
 // Strip removes ANSI escape sequences from s. When cursor positioning sequences
 // are detected, a temporary VT emulator is used for correct rendering. Otherwise,
 // a fast regex-based strip is used.
@@ -40,6 +79,9 @@ func Strip(s string, cols int) string {
 
 	if !cursorAnyPattern.MatchString(s) {
 		result := s
+		if overwritePattern.MatchString(s) {
+			result = overwriteLines(s)
+		}
 		for _, re := range ansiPatterns {
 			result = re.ReplaceAllString(result, "")
 		}

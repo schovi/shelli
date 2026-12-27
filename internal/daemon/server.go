@@ -897,6 +897,7 @@ func (s *Server) handleSend(req Request) Response {
 		return Response{Success: false, Error: fmt.Sprintf("session %q is stopped", req.Name)}
 	}
 	p := h.pty
+	screen := h.screen
 	s.mu.Unlock()
 
 	if p == nil {
@@ -907,8 +908,14 @@ func (s *Server) handleSend(req Request) Response {
 	if data == nil {
 		data = []byte(req.Input)
 	}
+	enter := byte('\n')
+	if screen != nil {
+		// Full-screen apps read raw keys, and the Enter key sends a carriage return.
+		enter = '\r'
+		data = screen.EncodeKeys(data)
+	}
 	if req.Newline {
-		data = append(data, '\n')
+		data = append(data, enter)
 	}
 
 	var position int64
