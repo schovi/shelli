@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/schovi/shelli/internal/vterm"
 	"github.com/schovi/shelli/internal/daemon"
+	"github.com/schovi/shelli/internal/vterm"
 	"github.com/spf13/cobra"
 )
 
@@ -20,12 +20,12 @@ Returns matching lines with optional context lines before and after.`,
 }
 
 var (
-	searchBeforeFlag    int
-	searchAfterFlag     int
-	searchAroundFlag    int
+	searchBeforeFlag     int
+	searchAfterFlag      int
+	searchAroundFlag     int
 	searchIgnoreCaseFlag bool
-	searchStripAnsiFlag bool
-	searchJsonFlag      bool
+	searchStripAnsiFlag  bool
+	searchJsonFlag       bool
 )
 
 func init() {

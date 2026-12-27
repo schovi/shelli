@@ -17,6 +17,10 @@ Quick start:
   shelli read myshell                       # Read new output
   shelli stop myshell                       # Stop (keeps output)
   shelli kill myshell                       # Kill (deletes everything)`,
+	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+		// Usage text helps with wrong flags, not with a failed command.
+		cmd.SilenceUsage = true
+	},
 }
 
 func Execute() {
