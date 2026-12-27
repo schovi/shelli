@@ -29,24 +29,24 @@ shelli provides persistent interactive shell sessions via PTY-backed processes m
 - `server.go`: Session manager with PTY handles, session state, and process lifecycle
 - `client.go`: Unix socket client for CLI-to-daemon communication
 - `storage.go`: `OutputStorage` interface for pluggable backends
-- `storage_memory.go`: In-memory storage with circular buffer (default, 10MB limit)
-- `storage_file.go`: File-based persistent storage
+- `storage_memory.go`: In-memory storage that drops the oldest output over its limit (`--memory-backend`, 10MB)
+- `storage_file.go`: File-based persistent storage (default, no size limit)
 - `runtime.go`: Runtime directory checks, the daemon lock, and socket ownership
 - `process.go`: Command lookup in the caller's environment, process group signals, and exit codes
 - `pty.go`: PTY handle with bounded writes
 - `wait.go`, `client_wait.go`: Server and client side of blocking reads
 - `constants.go`: Shared constants (buffer sizes, timeouts)
-- Socket at `/tmp/shelli-{uid}/shelli.sock`, auto-started on first command
+- Socket at `shelli-{uid}/shelli.sock` in `os.TempDir()` (`$TMPDIR`, else `/tmp`), auto-started on first command
 
 **MCP Server** (`internal/mcp/`)
 - `server.go`: JSON-RPC stdio server implementing MCP protocol. Tool calls for one session run in arrival order, other calls run in parallel
 - `output.go`: Plain-text results, size limits, and the grep layout of search results
 - `tools.go`: Six tools: create/exec/send/read/list/manage. Every conversation pays for the definitions, so a test limits their size
-- Started via `shelli daemon --mcp`
+- Started via `shelli daemon --mcp`. It is a separate process and a client of the daemon
 
 **CLI** (`cmd/`)
 - Cobra commands wrapping client calls
-- Commands: create, exec, send, read, list, stop, kill, search, cursor, version, daemon
+- Commands: create, exec, send, read, search, list, info, clear, resize, stop, kill, version, daemon
 
 **Utilities** (`internal/`)
 - `wait/`: Shared polling for silence, regex matches, and text prompts. The daemon supplies byte ranges for text and full frames for TUI sessions.
@@ -121,10 +121,10 @@ The plugin teaches Claude when to use shelli (SSH, REPLs, databases, stateful wo
 
 ## Tooling
 
-- **Linting**: `.golangci.yml` - golangci-lint config with gosec, gocritic, revive
-- **CI/CD**: `.github/workflows/ci.yml` - lint, test, build, security on push/PR
+- **Linting**: `.golangci.yml` - golangci-lint config. gosec and govulncheck run on their own (`make security`)
+- **CI/CD**: `.github/workflows/ci.yml` - lint, test, build, security on push/PR. Everything runs on Ubuntu. The build also compiles for macOS, but the tests do not run there
 - **Releases**: `.goreleaser.yml` - multi-platform binaries, Homebrew tap update on tags
-- **Tests**: `internal/vterm/strip_test.go`, `internal/vterm/screen_test.go`, `internal/wait/wait_test.go`, `internal/daemon/limitlines_test.go`
+- **Tests**: next to the code. `internal/daemon/server_test.go` and `regression_test.go` start real daemons and shells, so run `make test` on macOS too
 - **Version**: `shelli version` - build info injected by goreleaser
 
 ## Documentation Sync Rules

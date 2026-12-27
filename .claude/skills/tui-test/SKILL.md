@@ -5,7 +5,7 @@ description: "Test how well shelli drives TUI applications, with a scored protoc
 
 # TUI Testing Skill
 
-Comprehensive TUI app testing for shelli. Validates create, baseline read, snapshot, snapshot consistency, follow mode, keyboard input, resize, and cleanup across 20 TUI applications using a parallel team of agents.
+Comprehensive TUI app testing for shelli. Validates create, baseline read, snapshot, snapshot consistency, follow mode, keyboard input, resize, and cleanup across 19 TUI applications using a parallel team of agents.
 
 ## Invocation
 
@@ -13,11 +13,11 @@ Comprehensive TUI app testing for shelli. Validates create, baseline read, snaps
 /tui-test [app1 app2 ...]
 ```
 
-Without arguments: tests all 20 apps. With arguments: tests only the listed apps.
+Without arguments: tests all 19 apps. With arguments: tests only the listed apps.
 
 Examples:
 ```
-/tui-test                          # all 20 apps
+/tui-test                          # all 19 apps
 /tui-test htop lazygit less        # specific apps only
 /tui-test --category monitors      # category shorthand (see App Registry)
 ```
@@ -318,7 +318,7 @@ Lists, previews, navigation keys. Test arrow keys and cursor movement.
 - **Launch**: `ranger`
 - **Key test**: Send `j` twice then `k` once (down, down, up)
 - **Expected change**: File selection cursor moves
-- **Notes**: Three-column layout. Preview pane. Python-based. Works after snapshot truncation suppression fix.
+- **Notes**: Three-column layout. Preview pane. Python-based.
 
 #### nnn
 
@@ -375,7 +375,7 @@ Modal input, scrolling, search. These stress different aspects of TUI handling.
 - **Key test**: Send `:set number\r` (turn on line numbers)
 - **Expected change**: Line numbers appear in left gutter
 - **Setup**: Before create, write a test file: `echo "line1\nline2\nline3\nline4\nline5" > /tmp/shelli-test-vim.txt`
-- **Notes**: Alt screen, complex escape sequences. Works after snapshot truncation suppression fix.
+- **Notes**: Alt screen, complex escape sequences.
 
 #### less
 
@@ -383,7 +383,7 @@ Modal input, scrolling, search. These stress different aspects of TUI handling.
 - **Launch**: `less README.md` (use repo's README)
 - **Key test**: Send `G` (jump to end of file)
 - **Expected change**: Shows end of file, status bar shows "(END)" or percentage
-- **Notes**: Simple pager. Strip-ansi works after newline grid sizing fix.
+- **Notes**: Simple pager.
 
 #### micro
 
@@ -392,7 +392,7 @@ Modal input, scrolling, search. These stress different aspects of TUI handling.
 - **Key test**: Type `hello shelli` then snapshot
 - **Expected change**: Text appears in editor buffer
 - **Setup**: `touch /tmp/shelli-test-micro.txt`
-- **Notes**: Modern terminal editor. Uses tcell. Works after snapshot truncation suppression fix.
+- **Notes**: Modern terminal editor. Uses tcell.
 
 ### Category: Network / Chat
 
@@ -451,7 +451,7 @@ Multi-pane, list-based, longer content. Some need minimal config.
 - **Launch**: `bat --paging=always README.md`
 - **Key test**: Send `G` (jump to end, uses less-style paging)
 - **Expected change**: Shows end of file
-- **Notes**: Syntax-highlighted pager. Wraps less internally. Strip-ansi works after newline grid sizing fix.
+- **Notes**: Syntax-highlighted pager. Wraps less internally.
 
 ---
 

@@ -8,8 +8,8 @@ import (
 
 var rootCmd = &cobra.Command{
 	Use:   "shelli",
-	Short: "Shell Interactive - session manager for AI agents",
-	Long: `shelli (Shell Interactive) enables AI agents to interact with persistent interactive shell sessions (REPLs, SSH, database CLIs, etc.)
+	Short: "Shell Interface - session manager for AI agents",
+	Long: `shelli (Shell Interface) enables AI agents to interact with persistent interactive shell sessions (REPLs, SSH, database CLIs, etc.)
 
 Quick start:
   shelli create myshell                     # Start a shell session

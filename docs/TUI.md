@@ -38,7 +38,7 @@ No raw byte storage is used for TUI sessions. The emulator handles:
 
 ### Version counter
 
-An atomic version counter increments on every `Write()`. This replaces byte-count-based change detection:
+An atomic version counter increments on every `Write()`:
 - `handleSize` returns the version counter for TUI sessions
 - `handleRead` with `ReadModeNew` compares version against stored read position
 - Pattern and settle waits fetch the full screen after its version changes.
@@ -46,7 +46,7 @@ An atomic version counter increments on every `Write()`. This replaces byte-coun
 
 ### Non-TUI sessions
 
-Non-TUI sessions are unchanged: raw byte storage with the existing OutputStorage interface.
+Non-TUI sessions store the raw bytes through the `OutputStorage` interface. `internal/vterm/query.go` answers terminal queries there.
 
 ## Terminal Query Responses
 
@@ -58,7 +58,9 @@ Handled queries include:
 - DSR (Device Status Report): `ESC[5n`, `ESC[6n`
 - Cursor Position Report
 
-This replaces the old hand-rolled `TerminalResponder` with the emulator's built-in handlers.
+## Keys
+
+The daemon rewrites arrow, Home and End keys when the app set application cursor mode. The Enter that `exec` adds is a carriage return.
 
 ## Snapshot Mechanism
 
@@ -82,7 +84,7 @@ The `vterm.Strip()` function (`internal/vterm/strip.go`) removes ANSI escape seq
 
 ### Two paths
 
-1. **Fast path (no cursor sequences)**: Regex-based stripping of CSI, OSC, charset, keypad, DEC private mode, and ESC+letter sequences.
+1. **Fast path (no cursor sequences)**: `overwrite.go` first rebuilds lines that a carriage return, backspace or erase changed. Then regexes remove CSI, OSC, charset, keypad, DEC private mode, and ESC+letter sequences.
 
 2. **Emulator path (has cursor sequences)**: Creates a temporary VT emulator, writes the content, reads back `String()` (plain text). Handles all cursor positioning, erasing, and character rendering correctly.
 

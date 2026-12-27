@@ -102,15 +102,6 @@ func WithSocketDir(dir string) ServerOption {
 	}
 }
 
-// Deprecated: use WithStorage instead
-func WithMaxOutputSize(size int) ServerOption {
-	return func(s *Server) {
-		if mem, ok := s.storage.(*MemoryStorage); ok {
-			mem.maxOutputSize = size
-		}
-	}
-}
-
 func RuntimeDir() (string, error) {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("shelli-%d", os.Getuid())), nil
 }
