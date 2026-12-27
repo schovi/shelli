@@ -10,17 +10,18 @@ const (
 )
 
 type SessionMeta struct {
-	Name      string       `json:"name"`
-	Command   string       `json:"command"`
-	PID       int          `json:"pid"`
-	State     SessionState `json:"state"`
-	CreatedAt time.Time    `json:"created_at"`
-	StoppedAt *time.Time   `json:"stopped_at,omitempty"`
+	Name      string           `json:"name"`
+	Command   string           `json:"command"`
+	PID       int              `json:"pid"`
+	State     SessionState     `json:"state"`
+	CreatedAt time.Time        `json:"created_at"`
+	StoppedAt *time.Time       `json:"stopped_at,omitempty"`
+	ExitCode  *int             `json:"exit_code,omitempty"`
 	ReadPos   int64            `json:"read_pos"`
 	Cursors   map[string]int64 `json:"cursors,omitempty"`
 	Cols      int              `json:"cols"`
-	Rows      int          `json:"rows"`
-	TUIMode   bool         `json:"tui_mode,omitempty"`
+	Rows      int              `json:"rows"`
+	TUIMode   bool             `json:"tui_mode,omitempty"`
 }
 
 type OutputStorage interface {

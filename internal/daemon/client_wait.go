@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"time"
 
@@ -91,9 +92,12 @@ func (c *Client) Exec(name string, opts ExecOptions) (*ExecResult, error) {
 		timeoutSec = 10
 	}
 
-	output, end, err := c.waitForOutput(name, start, WaitOptions{
+	output, end, exitCode, err := c.waitForOutput(name, start, WaitOptions{
 		WaitPattern: opts.WaitPattern, SettleMs: settleMs, WaitPrompt: opts.WaitPrompt, TimeoutSec: timeoutSec,
 	})
+	if exitCode != nil && errors.Is(err, wait.ErrSessionExited) {
+		err = fmt.Errorf("%w (exit code %d)", err, *exitCode)
+	}
 	return &ExecResult{Input: opts.Input, Output: output, Position: end}, err
 }
 
@@ -112,7 +116,7 @@ func (c *Client) WaitRead(name, cursor string, opts WaitOptions) (string, int, e
 	case position.supportsRange:
 		start = max(position.read, position.lastInput)
 	}
-	output, end, err := c.waitForOutput(name, start, opts)
+	output, end, _, err := c.waitForOutput(name, start, opts)
 	if err != nil {
 		return output, end, err
 	}
@@ -143,9 +147,12 @@ func (position outputPosition) checkPromptWait(enabled bool) error {
 	return nil
 }
 
-func (c *Client) waitForOutput(name string, start int, opts WaitOptions) (string, int, error) {
-	return wait.ForOutput(func(from int) (wait.Output, error) {
-		return c.readFrom(name, from, opts.WaitPrompt)
+func (c *Client) waitForOutput(name string, start int, opts WaitOptions) (string, int, *int, error) {
+	var exitCode *int
+	text, end, err := wait.ForOutput(func(from int) (wait.Output, error) {
+		output, code, err := c.readFrom(name, from, opts.WaitPrompt)
+		exitCode = code
+		return output, err
 	}, wait.Config{
 		Pattern: opts.WaitPattern, SettleMs: opts.SettleMs, WaitPrompt: opts.WaitPrompt,
 		TimeoutSec: opts.TimeoutSec, StartPosition: start,
@@ -154,17 +161,18 @@ func (c *Client) waitForOutput(name string, start int, opts WaitOptions) (string
 			return position.size, position.stopped, err
 		},
 	})
+	return text, end, exitCode, err
 }
 
-func (c *Client) readFrom(name string, from int, prompt bool) (wait.Output, error) {
+func (c *Client) readFrom(name string, from int, prompt bool) (wait.Output, *int, error) {
 	data, err := c.waitRequest(Request{Action: "read", Name: name, Mode: readModeFrom, StartPosition: int64(from), WaitPrompt: prompt})
 	if err != nil {
-		return wait.Output{}, err
+		return wait.Output{}, nil, err
 	}
 	text, hasText := data["output"].(string)
 	position, hasPosition := data["position"].(float64)
 	if !hasText || !hasPosition {
-		return wait.Output{}, fmt.Errorf("missing output or position field")
+		return wait.Output{}, nil, fmt.Errorf("missing output or position field")
 	}
 	end := int(position)
 	if start, ok := data["start_position"].(float64); ok {
@@ -172,7 +180,7 @@ func (c *Client) readFrom(name string, from int, prompt bool) (wait.Output, erro
 		if encoded, ok := data["output_base64"].(string); ok {
 			raw, err := base64.StdEncoding.DecodeString(encoded)
 			if err != nil {
-				return wait.Output{}, fmt.Errorf("decode output: %w", err)
+				return wait.Output{}, nil, fmt.Errorf("decode output: %w", err)
 			}
 			text = string(raw)
 		}
@@ -192,10 +200,15 @@ func (c *Client) readFrom(name string, from int, prompt bool) (wait.Output, erro
 	if timestamp, ok := data["changed_at"].(string); ok {
 		changedAt, _ = time.Parse(time.RFC3339Nano, timestamp)
 	}
+	var exitCode *int
+	if code, ok := data["exit_code"].(float64); ok {
+		value := int(code)
+		exitCode = &value
+	}
 	return wait.Output{
 		Text: text, Start: from, Position: end, Stopped: data["state"] == string(StateStopped),
 		Prompt: isPrompt, ChangedAt: changedAt,
-	}, nil
+	}, exitCode, nil
 }
 
 func (c *Client) waitRequest(request Request) (map[string]any, error) {

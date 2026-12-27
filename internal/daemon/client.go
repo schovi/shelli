@@ -6,7 +6,10 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 type Client struct {
@@ -21,7 +24,21 @@ func NewClientWithSocketPath(path string) *Client {
 	return &Client{customSocketPath: path}
 }
 
+func (c *Client) socketPath() (string, error) {
+	if c.customSocketPath != "" {
+		return c.customSocketPath, nil
+	}
+	return SocketPath()
+}
+
 func (c *Client) EnsureDaemon() error {
+	socket, err := c.socketPath()
+	if err != nil {
+		return err
+	}
+	if err := runtimeDirectory(filepath.Dir(socket), true); err != nil {
+		return err
+	}
 	if c.Ping() {
 		return nil
 	}
@@ -31,14 +48,14 @@ func (c *Client) EnsureDaemon() error {
 		return fmt.Errorf("get executable path: %w", err)
 	}
 
-	cmd := exec.Command(exePath, "daemon")
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-	cmd.Stdin = nil
+	cmd := exec.Command(exePath, "daemon", "--auto-start") // #nosec G702 -- start the current executable
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start daemon: %w", err)
 	}
+
+	go cmd.Wait()
 
 	deadline := time.Now().Add(DaemonStartTimeout)
 	for time.Now().Before(deadline) {
@@ -48,16 +65,7 @@ func (c *Client) EnsureDaemon() error {
 		}
 	}
 
-	sockPath := ""
-	if sp, err := SocketPath(); err == nil {
-		sockPath = sp
-	}
-	if sockPath != "" {
-		if _, err := os.Stat(sockPath); err == nil {
-			return fmt.Errorf("daemon failed to start within %s. Stale socket found at %s. Try: rm %s && shelli daemon", DaemonStartTimeout, sockPath, sockPath)
-		}
-	}
-	return fmt.Errorf("daemon failed to start within %s. Socket: %s. Try: rm %s && shelli daemon", DaemonStartTimeout, sockPath, sockPath)
+	return fmt.Errorf("daemon failed to start within %s at %s. Run shelli daemon to see the startup error", DaemonStartTimeout, socket)
 }
 
 func (c *Client) Ping() bool {
@@ -80,12 +88,20 @@ func (c *Client) Create(name string, opts CreateOptions) (map[string]interface{}
 		return nil, err
 	}
 
+	cwd, err := filepath.Abs(opts.Cwd)
+	if err != nil {
+		return nil, fmt.Errorf("resolve working directory: %w", err)
+	}
+	env := append(os.Environ(), "TERM=xterm-256color", "PWD="+cwd)
+	env = append(env, opts.Env...)
+
 	resp, err := c.send(Request{
 		Action:      "create",
 		Name:        name,
 		Command:     opts.Command,
-		Env:         opts.Env,
-		Cwd:         opts.Cwd,
+		Env:         env,
+		CallerEnv:   true,
+		Cwd:         cwd,
 		Cols:        opts.Cols,
 		Rows:        opts.Rows,
 		TUIMode:     opts.TUIMode,
@@ -190,17 +206,27 @@ func (c *Client) Send(name, input string, newline bool) error {
 }
 
 func (c *Client) sendInput(name, input string, newline bool) (*Response, error) {
-	resp, err := c.send(Request{
-		Action:  "send",
-		Name:    name,
-		Input:   input,
-		Newline: newline,
-	})
+	request := Request{Action: "send", Name: name, Input: input, Newline: newline}
+	if !utf8.ValidString(input) {
+		request.InputBytes = []byte(input)
+		if newline {
+			request.InputBytes = append(request.InputBytes, '\n')
+		}
+		request.Input = ""
+		request.Newline = false
+	}
+	resp, err := c.send(request)
 	if err != nil {
 		return nil, err
 	}
 	if !resp.Success {
 		return nil, fmt.Errorf("%s", resp.Error)
+	}
+	if request.InputBytes != nil {
+		data, _ := resp.Data.(map[string]any)
+		if data["binary_input"] != true {
+			return nil, fmt.Errorf("running daemon does not support binary input")
+		}
 	}
 	return resp, nil
 }
@@ -261,6 +287,8 @@ type InfoResponse struct {
 	Command       string           `json:"command"`
 	CreatedAt     string           `json:"created_at"`
 	StoppedAt     string           `json:"stopped_at,omitempty"`
+	ExitCode      *int             `json:"exit_code,omitempty"`
+	OutputError   string           `json:"output_error,omitempty"`
 	BytesBuffered int64            `json:"bytes_buffered"`
 	ReadPosition  int64            `json:"read_position"`
 	Cols          int              `json:"cols"`
@@ -378,23 +406,27 @@ func (c *Client) ReadWithCursor(name, mode, cursor string, headLines, tailLines 
 }
 
 func (c *Client) send(req Request) (*Response, error) {
-	var sockPath string
-	if c.customSocketPath != "" {
-		sockPath = c.customSocketPath
-	} else {
-		var err error
-		sockPath, err = SocketPath()
-		if err != nil {
-			return nil, err
-		}
+	sockPath, err := c.socketPath()
+	if err != nil {
+		return nil, err
 	}
-	conn, err := net.Dial("unix", sockPath)
+	if err := runtimeDirectory(filepath.Dir(sockPath), false); err != nil {
+		return nil, err
+	}
+	if _, err := ownedSocket(sockPath); err != nil {
+		return nil, err
+	}
+	timeout := ClientDeadline
+	if req.Action == "ping" {
+		timeout = 250 * time.Millisecond
+	}
+	conn, err := net.DialTimeout("unix", sockPath, timeout)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
 
-	conn.SetDeadline(time.Now().Add(ClientDeadline))
+	conn.SetDeadline(time.Now().Add(timeout))
 
 	req.Version = ProtocolVersion
 

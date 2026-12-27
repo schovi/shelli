@@ -48,6 +48,12 @@ func runInfo(cmd *cobra.Command, args []string) error {
 		if info.StoppedAt != "" {
 			fmt.Printf("Stopped: %s\n", info.StoppedAt)
 		}
+		if info.ExitCode != nil {
+			fmt.Printf("Exit:    %d\n", *info.ExitCode)
+		}
+		if info.OutputError != "" {
+			fmt.Printf("Output error: %s\n", info.OutputError)
+		}
 		if info.Uptime > 0 {
 			fmt.Printf("Uptime:  %s\n", formatDuration(info.Uptime))
 		}

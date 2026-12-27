@@ -1,11 +1,11 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -18,12 +18,13 @@ import (
 )
 
 var (
-	daemonMaxOutputFlag   string
-	daemonMCPFlag         bool
-	daemonDataDirFlag     string
-	daemonMemoryBackend   bool
-	daemonStoppedTTLFlag  string
-	daemonLogFileFlag     string
+	daemonMaxOutputFlag  string
+	daemonMCPFlag        bool
+	daemonAutoStartFlag  bool
+	daemonDataDirFlag    string
+	daemonMemoryBackend  bool
+	daemonStoppedTTLFlag string
+	daemonLogFileFlag    string
 )
 
 var daemonCmd = &cobra.Command{
@@ -34,6 +35,8 @@ var daemonCmd = &cobra.Command{
 }
 
 func init() {
+	daemonCmd.Flags().BoolVar(&daemonAutoStartFlag, "auto-start", false, "Start daemon from a client")
+	daemonCmd.Flags().MarkHidden("auto-start")
 	daemonCmd.Flags().StringVar(&daemonMaxOutputFlag, "max-output", "10MB",
 		"Maximum output buffer size per session for memory backend (e.g., 10MB, 1GB)")
 	daemonCmd.Flags().BoolVar(&daemonMCPFlag, "mcp", false,
@@ -67,14 +70,6 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 
 	var opts []daemon.ServerOption
 
-	if daemonDataDirFlag == "" {
-		runtimeDir, err := daemon.RuntimeDir()
-		if err != nil {
-			return fmt.Errorf("get runtime dir: %w", err)
-		}
-		daemonDataDirFlag = filepath.Join(runtimeDir, "data")
-	}
-
 	if daemonMemoryBackend {
 		maxSize, err := parseSize(daemonMaxOutputFlag)
 		if err != nil {
@@ -82,11 +77,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		}
 		opts = append(opts, daemon.WithStorage(daemon.NewMemoryStorage(maxSize)))
 	} else {
-		fileStorage, err := daemon.NewFileStorage(daemonDataDirFlag)
-		if err != nil {
-			return fmt.Errorf("create file storage: %w", err)
-		}
-		opts = append(opts, daemon.WithStorage(fileStorage))
+		opts = append(opts, daemon.WithFileStorage(daemonDataDirFlag))
 	}
 
 	if daemonStoppedTTLFlag != "" {
@@ -102,17 +93,25 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	defer server.Shutdown()
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-
+	defer signal.Stop(sigCh)
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		<-sigCh
-		fmt.Println("Shutting down daemon...")
-		server.Shutdown()
-		os.Exit(0)
+		select {
+		case <-sigCh:
+			server.Shutdown()
+		case <-done:
+		}
 	}()
 
-	return server.Start()
+	err = server.Start()
+	if daemonAutoStartFlag && errors.Is(err, daemon.ErrDaemonRunning) {
+		return nil
+	}
+	return err
 }
 
 func runMCPServer() error {

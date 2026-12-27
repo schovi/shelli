@@ -23,10 +23,12 @@ func socketTestDir(t *testing.T) string {
 
 func setupTestServer(t *testing.T) (*Client, func()) {
 	t.Helper()
+	return setupTestServerWithStorage(t, NewMemoryStorage(1024*1024))
+}
 
+func setupTestServerWithStorage(t *testing.T, storage OutputStorage) (*Client, func()) {
+	t.Helper()
 	tmpDir := socketTestDir(t)
-
-	storage := NewMemoryStorage(1024 * 1024)
 	srv, err := NewServer(
 		WithStorage(storage),
 		WithSocketDir(tmpDir),
@@ -471,7 +473,7 @@ func TestWaitRangeUsesBytePositions(t *testing.T) {
 	if err != nil || !strings.HasPrefix(data["output"].(string), "echo fresh") || data["start_position"] != float64(start) {
 		t.Fatalf("ranged read after invalid UTF-8: response %+v, error %v", response, err)
 	}
-	ranged, err := client.readFrom("binary", start, false)
+	ranged, _, err := client.readFrom("binary", start, false)
 	if err != nil || !strings.Contains(ranged.Text, "\xff") {
 		t.Fatalf("ranged read lost a byte: %q, %v", ranged.Text, err)
 	}
@@ -564,10 +566,10 @@ func TestExecWaitReturnsWhenSessionExits(t *testing.T) {
 			waitForOutput(t, client, test.name, "ready$ ")
 			start := time.Now()
 			result, err := client.Exec(test.name, ExecOptions{
-				Input: "echo last; exit", WaitPattern: test.pattern, WaitPrompt: test.prompt, TimeoutSec: 3,
+				Input: "echo last; exit 7", WaitPattern: test.pattern, WaitPrompt: test.prompt, TimeoutSec: 3,
 			})
 			if test.wantError {
-				if err == nil || !strings.Contains(err.Error(), "session exited before pattern matched") {
+				if err == nil || !strings.Contains(err.Error(), "session exited before pattern matched") || !strings.Contains(err.Error(), "exit code 7") {
 					t.Fatalf("wanted exit error, got %v", err)
 				}
 			} else if err != nil {

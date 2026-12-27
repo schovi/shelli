@@ -23,6 +23,22 @@ func readPosition(meta *SessionMeta, cursor string) int64 {
 	return meta.ReadPos
 }
 
+func (s *Server) setReadPosition(req Request, meta *SessionMeta, position int64) error {
+	if readPosition(meta, req.Cursor) == position {
+		return nil
+	}
+	return s.storage.UpdateMeta(req.Name, func(meta *SessionMeta) {
+		if req.Cursor == "" {
+			meta.ReadPos = position
+			return
+		}
+		if meta.Cursors == nil {
+			meta.Cursors = make(map[string]int64)
+		}
+		meta.Cursors[req.Cursor] = position
+	})
+}
+
 func (s *Server) outputPosition(h *sessionHandle) (int64, error) {
 	if h.screen != nil {
 		return int64(h.screen.Version()), nil // #nosec G115 -- version counter won't reach int64 max
@@ -30,16 +46,13 @@ func (s *Server) outputPosition(h *sessionHandle) (int64, error) {
 	return s.storage.Size(h.name)
 }
 
-func (s *Server) handleWaitRead(req Request, h *sessionHandle, state SessionState) Response {
+func (s *Server) handleWaitRead(req Request, h *sessionHandle, state SessionState, exitCode *int) Response {
 	if req.StartPosition < 0 {
 		return Response{Success: false, Error: "start position must be non-negative"}
 	}
 	if req.WaitPrompt && h.tuiMode {
 		return Response{Success: false, Error: "prompt waits are not supported for TUI sessions"}
 	}
-
-	h.outputMu.Lock()
-	defer h.outputMu.Unlock()
 
 	position, err := s.outputPosition(h)
 	if err != nil {
@@ -49,21 +62,14 @@ func (s *Server) handleWaitRead(req Request, h *sessionHandle, state SessionStat
 		if req.StartPosition > position {
 			return Response{Success: true}
 		}
-		err := s.storage.UpdateMeta(h.name, func(meta *SessionMeta) {
-			if req.StartPosition <= readPosition(meta, req.Cursor) {
-				return
-			}
-			if req.Cursor == "" {
-				meta.ReadPos = req.StartPosition
-			} else {
-				if meta.Cursors == nil {
-					meta.Cursors = make(map[string]int64)
-				}
-				meta.Cursors[req.Cursor] = req.StartPosition
-			}
-		})
+		meta, err := s.storage.LoadMeta(h.name)
 		if err != nil {
-			return Response{Success: false, Error: fmt.Sprintf("advance read position: %v", err)}
+			return Response{Error: fmt.Sprintf("load meta: %v", err)}
+		}
+		if req.StartPosition > readPosition(meta, req.Cursor) {
+			if err := s.setReadPosition(req, meta, req.StartPosition); err != nil {
+				return Response{Error: fmt.Sprintf("advance read position: %v", err)}
+			}
 		}
 		return Response{Success: true}
 	}
@@ -73,6 +79,10 @@ func (s *Server) handleWaitRead(req Request, h *sessionHandle, state SessionStat
 		start = 0
 	}
 	data := map[string]any{"position": position, "start_position": start, "state": state, "output": ""}
+	if exitCode != nil {
+		data["exit_code"] = *exitCode
+	}
+
 	if position == start {
 		return Response{Success: true, Data: data}
 	}
