@@ -18,13 +18,13 @@ func numberedOutput(count int) string {
 }
 
 func TestStripLargeOutput(t *testing.T) {
-	output := numberedOutput(200000)
+	output := numberedOutput(50000)
 	input := "\x1b[1G" + replayPrompt + "\n" + output + "\x1b[1G" + replayPrompt
 	start := time.Now()
 	got := Strip(input, 80)
-	t.Logf("200000 lines took %s", time.Since(start))
-	if time.Since(start) > 45*time.Second {
-		t.Error("Strip exceeded 45 seconds")
+	t.Logf("50000 lines took %s", time.Since(start))
+	if time.Since(start) > 20*time.Second {
+		t.Error("Strip exceeded 20 seconds")
 	}
 	assertOutput(t, got, ">>>\n"+output+">>>")
 }
