@@ -205,3 +205,19 @@ func TestWaitPromptRejectsOtherWaitModes(t *testing.T) {
 		}
 	}
 }
+
+func TestOutputLimitValidation(t *testing.T) {
+	registry := NewToolRegistry()
+	for name, call := range map[string]func(json.RawMessage) (*CallToolResult, error){
+		"exec": registry.callExec,
+		"read": registry.callRead,
+	} {
+		for _, invalid := range []string{"0", "-1", "1.5", "null"} {
+			args := json.RawMessage(`{"input":"x","wait_prompt":true,"settle_ms":0,"max_output_bytes":` + invalid + `}`)
+			_, err := call(args)
+			if err == nil || !strings.Contains(err.Error(), "max_output_bytes") {
+				t.Errorf("%s accepted %s: %v", name, invalid, err)
+			}
+		}
+	}
+}

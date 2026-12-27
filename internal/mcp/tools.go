@@ -4,10 +4,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"sync"
 
 	"github.com/schovi/shelli/internal/daemon"
 	"github.com/schovi/shelli/internal/escape"
-	"github.com/schovi/shelli/internal/vterm"
 )
 
 type toolEntry struct {
@@ -18,6 +18,7 @@ type toolEntry struct {
 type ToolRegistry struct {
 	client  *daemon.Client
 	entries []toolEntry
+	startup sync.Mutex
 }
 
 func (r *ToolRegistry) register(name, description string, schema map[string]interface{}, handler func(json.RawMessage) (*CallToolResult, error)) {
@@ -58,7 +59,7 @@ var createSchema = map[string]interface{}{
 		},
 		"tui": map[string]interface{}{
 			"type":        "boolean",
-			"description": "Enable TUI mode for apps like vim, htop. Auto-truncates buffer on frame boundaries to reduce storage.",
+			"description": "Track the current screen for full-screen apps such as Vim or htop.",
 		},
 		"if_not_exists": map[string]interface{}{
 			"type":        "boolean",
@@ -71,6 +72,7 @@ var createSchema = map[string]interface{}{
 var execSchema = map[string]interface{}{
 	"type": "object",
 	"properties": map[string]interface{}{
+		"max_output_bytes": maxOutputBytesSchema,
 		"name": map[string]interface{}{
 			"type":        "string",
 			"description": "Session name",
@@ -89,7 +91,7 @@ var execSchema = map[string]interface{}{
 		},
 		"wait_prompt": map[string]interface{}{
 			"type":        "boolean",
-			"description": "Heuristic prompt detection for shells, REPLs, SSH, and database CLIs. Waits for 300 ms of quiet. Mutually exclusive with wait_pattern or settle_ms. Unsupported for TUI sessions.",
+			"description": "Wait for a text prompt after 300 ms of silence. Incompatible with wait_pattern, settle_ms, and TUI sessions.",
 		},
 		"timeout_sec": map[string]interface{}{
 			"type":        "integer",
@@ -117,7 +119,7 @@ var sendSchema = map[string]interface{}{
 		"inputs": map[string]interface{}{
 			"type":        "array",
 			"items":       map[string]interface{}{"type": "string"},
-			"description": "PREFERRED for sequences. Send multiple inputs in one call - each as separate PTY write. Use when sending message + Enter (e.g., [\"text\", \"\\r\"]), commands + confirmations, or any multi-step input. More efficient than multiple send calls. Mutually exclusive with input and input_base64.",
+			"description": "Send each item in a separate terminal write. Use for text followed by Enter. Incompatible with input and input_base64.",
 		},
 		"input_base64": map[string]interface{}{
 			"type":        "string",
@@ -130,13 +132,14 @@ var sendSchema = map[string]interface{}{
 var readSchema = map[string]interface{}{
 	"type": "object",
 	"properties": map[string]interface{}{
+		"max_output_bytes": maxOutputBytesSchema,
 		"name": map[string]interface{}{
 			"type":        "string",
 			"description": "Session name",
 		},
 		"all": map[string]interface{}{
 			"type":        "boolean",
-			"description": "If true, read all output from session start. If false (default), read only new output since last read. Mutually exclusive with head/tail.",
+			"description": "Read all buffered output. Defaults to new output since the last read. Incompatible with head, tail, or waits.",
 		},
 		"head": map[string]interface{}{
 			"type":        "integer",
@@ -156,7 +159,7 @@ var readSchema = map[string]interface{}{
 		},
 		"wait_prompt": map[string]interface{}{
 			"type":        "boolean",
-			"description": "Heuristic prompt detection. Returns output since the last input after 300 ms of silence, even if already read. Use for shells, REPLs, SSH, and database CLIs. Mutually exclusive with wait_pattern or settle_ms. Unsupported for TUI sessions.",
+			"description": "Wait for a text prompt after 300 ms of silence. Return output since the last input. Incompatible with wait_pattern, settle_ms, and TUI sessions.",
 		},
 		"timeout_sec": map[string]interface{}{
 			"type":        "integer",
@@ -168,7 +171,7 @@ var readSchema = map[string]interface{}{
 		},
 		"snapshot": map[string]interface{}{
 			"type":        "boolean",
-			"description": "Force TUI redraw via resize and read clean frame. Requires TUI mode (--tui on create). Incompatible with all, wait_pattern, or wait_prompt.",
+			"description": "Resize to force a TUI redraw and read the new frame. Requires tui on create. Incompatible with all, cursor, wait_pattern, or wait_prompt.",
 		},
 		"cursor": map[string]interface{}{
 			"type":        "string",
@@ -283,19 +286,19 @@ var searchSchema = map[string]interface{}{
 
 func NewToolRegistry() *ToolRegistry {
 	r := &ToolRegistry{client: daemon.NewClient()}
-	r.register("create", "Create a new interactive shell session. Use for REPLs, SSH, database CLIs, or any stateful workflow.", createSchema, r.callCreate)
-	r.register("exec", "Send a command to a session and wait for output. Adds newline automatically, waits for output to settle, a regex match, or a text prompt with wait_prompt. Input is sent as literal text (no escape interpretation). For TUI apps or precise control, use 'send' with separate arguments: send session \"hello\" \"\\r\"", execSchema, r.callExec)
-	r.register("send", "Send raw input to a session without waiting. Low-level command for precise control. Escape sequences (\\n, \\r, \\x03, etc.) are always interpreted. No newline added automatically.", sendSchema, r.callSend)
-	r.register("read", "Read output from a session. Read new or all output, or wait for a regex, silence, or a text prompt.", readSchema, r.callRead)
-	r.register("list", "List all active sessions with their status", listSchema, func(_ json.RawMessage) (*CallToolResult, error) {
+	r.register("create", "Start a persistent terminal session with a command or your default shell.", createSchema, r.callCreate)
+	r.register("exec", "Send a literal command plus newline and wait for output. Use wait_prompt for shells, REPLs, SSH, and database CLIs.", execSchema, r.callExec)
+	r.register("send", "Send input without waiting or adding a newline. Text inputs interpret escapes. Use input_base64 for exact bytes.", sendSchema, r.callSend)
+	r.register("read", "Read new output, all buffered output, or the first or last lines. Optionally wait for a regex, silence, or a text prompt.", readSchema, r.callRead)
+	r.register("list", "List running and stopped sessions.", listSchema, func(_ json.RawMessage) (*CallToolResult, error) {
 		return r.callList()
 	})
-	r.register("stop", "Stop a running session but keep output accessible. Use this to preserve session output after process ends.", stopSchema, r.callStop)
-	r.register("kill", "Kill/terminate a session and delete all output. Use 'stop' instead if you want to preserve output.", killSchema, r.callKill)
-	r.register("info", "Get detailed information about a session including state, PID, command, buffer size, terminal dimensions, and uptime", infoSchema, r.callInfo)
-	r.register("clear", "Clear the output buffer of a session and reset the read position. The session continues running.", clearSchema, r.callClear)
-	r.register("resize", "Resize terminal dimensions of a running session. At least one of cols or rows must be specified.", resizeSchema, r.callResize)
-	r.register("search", "Search session output buffer for regex patterns with context lines", searchSchema, r.callSearch)
+	r.register("stop", "Stop a running session and keep its output available.", stopSchema, r.callStop)
+	r.register("kill", "Delete a session and its output. Stop the process if it still runs.", killSchema, r.callKill)
+	r.register("info", "Show session state, command, buffer size, read position, and terminal dimensions.", infoSchema, r.callInfo)
+	r.register("clear", "Clear buffered output and reset read positions.", clearSchema, r.callClear)
+	r.register("resize", "Resize a running terminal. Set cols, rows, or both.", resizeSchema, r.callResize)
+	r.register("search", "Search buffered output with a regex. Return up to 200 matches with optional context.", searchSchema, r.callSearch)
 	return r
 }
 
@@ -307,16 +310,33 @@ func (r *ToolRegistry) List() []ToolDef {
 	return defs
 }
 
-func (r *ToolRegistry) Call(name string, args json.RawMessage) (*CallToolResult, error) {
-	if err := r.client.EnsureDaemon(); err != nil {
-		return nil, fmt.Errorf("daemon: %w", err)
-	}
-	for _, e := range r.entries {
-		if e.def.Name == name {
-			return e.handler(args)
+func (r *ToolRegistry) handler(name string) func(json.RawMessage) (*CallToolResult, error) {
+	for _, entry := range r.entries {
+		if entry.def.Name == name {
+			return entry.handler
 		}
 	}
-	return nil, fmt.Errorf("unknown tool: %s", name)
+	return nil
+}
+
+func (r *ToolRegistry) Call(name string, args json.RawMessage) (*CallToolResult, error) {
+	handler := r.handler(name)
+	if handler == nil {
+		return nil, fmt.Errorf("unknown tool: %s", name)
+	}
+	return r.call(handler, args)
+}
+
+func (r *ToolRegistry) call(handler func(json.RawMessage) (*CallToolResult, error), args json.RawMessage) (*CallToolResult, error) {
+	if r.client != nil {
+		r.startup.Lock()
+		err := r.client.EnsureDaemon()
+		r.startup.Unlock()
+		if err != nil {
+			return nil, fmt.Errorf("daemon: %w", err)
+		}
+	}
+	return handler(args)
 }
 
 type CreateArgs struct {
@@ -356,19 +376,24 @@ func (r *ToolRegistry) callCreate(args json.RawMessage) (*CallToolResult, error)
 }
 
 type ExecArgs struct {
-	Name        string `json:"name"`
-	Input       string `json:"input"`
-	SettleMs    *int   `json:"settle_ms"`
-	WaitPattern string `json:"wait_pattern"`
-	WaitPrompt  bool   `json:"wait_prompt"`
-	TimeoutSec  int    `json:"timeout_sec"`
-	StripAnsi   bool   `json:"strip_ansi"`
+	MaxOutputBytes json.RawMessage `json:"max_output_bytes"`
+	Name           string          `json:"name"`
+	Input          string          `json:"input"`
+	SettleMs       *int            `json:"settle_ms"`
+	WaitPattern    string          `json:"wait_pattern"`
+	WaitPrompt     bool            `json:"wait_prompt"`
+	TimeoutSec     int             `json:"timeout_sec"`
+	StripAnsi      bool            `json:"strip_ansi"`
 }
 
 func (r *ToolRegistry) callExec(args json.RawMessage) (*CallToolResult, error) {
 	var a ExecArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("parse args: %w", err)
+	}
+	limit, err := parseOutputLimit(a.MaxOutputBytes)
+	if err != nil {
+		return nil, err
 	}
 
 	if a.WaitPattern != "" && a.SettleMs != nil && *a.SettleMs > 0 {
@@ -396,39 +421,10 @@ func (r *ToolRegistry) callExec(args json.RawMessage) (*CallToolResult, error) {
 		TimeoutSec:  a.TimeoutSec,
 		SettleSet:   a.SettleMs != nil,
 	})
-	if err != nil {
-		if result == nil || result.Output == "" {
-			return nil, err
-		}
-		output := result.Output
-		if a.StripAnsi {
-			output = vterm.StripDefault(output)
-		}
-		data, _ := json.MarshalIndent(map[string]interface{}{
-			"input":    result.Input,
-			"output":   output,
-			"position": result.Position,
-			"warning":  err.Error(),
-		}, "", "  ")
-		return &CallToolResult{
-			Content: []ContentBlock{{Type: "text", Text: string(data)}},
-			IsError: true,
-		}, nil
+	if err != nil && (result == nil || result.Output == "") {
+		return nil, err
 	}
-
-	output := result.Output
-	if a.StripAnsi {
-		output = vterm.StripDefault(output)
-	}
-
-	data, _ := json.MarshalIndent(map[string]interface{}{
-		"input":    result.Input,
-		"output":   output,
-		"position": result.Position,
-	}, "", "  ")
-	return &CallToolResult{
-		Content: []ContentBlock{{Type: "text", Text: string(data)}},
-	}, nil
+	return outputResult(map[string]interface{}{"input": result.Input}, result.Output, result.Position, limit, a.StripAnsi, err), nil
 }
 
 type SendArgs struct {
@@ -516,23 +512,28 @@ func (r *ToolRegistry) callSend(args json.RawMessage) (*CallToolResult, error) {
 }
 
 type ReadArgs struct {
-	Name        string `json:"name"`
-	All         bool   `json:"all"`
-	Head        int    `json:"head"`
-	Tail        int    `json:"tail"`
-	WaitPattern string `json:"wait_pattern"`
-	WaitPrompt  bool   `json:"wait_prompt"`
-	SettleMs    *int   `json:"settle_ms"`
-	TimeoutSec  int    `json:"timeout_sec"`
-	StripAnsi   bool   `json:"strip_ansi"`
-	Snapshot    bool   `json:"snapshot"`
-	Cursor      string `json:"cursor"`
+	MaxOutputBytes json.RawMessage `json:"max_output_bytes"`
+	Name           string          `json:"name"`
+	All            bool            `json:"all"`
+	Head           int             `json:"head"`
+	Tail           int             `json:"tail"`
+	WaitPattern    string          `json:"wait_pattern"`
+	WaitPrompt     bool            `json:"wait_prompt"`
+	SettleMs       *int            `json:"settle_ms"`
+	TimeoutSec     int             `json:"timeout_sec"`
+	StripAnsi      bool            `json:"strip_ansi"`
+	Snapshot       bool            `json:"snapshot"`
+	Cursor         string          `json:"cursor"`
 }
 
 func (r *ToolRegistry) callRead(args json.RawMessage) (*CallToolResult, error) {
 	var a ReadArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("parse args: %w", err)
+	}
+	limit, err := parseOutputLimit(a.MaxOutputBytes)
+	if err != nil {
+		return nil, err
 	}
 
 	modeCount := 0
@@ -587,18 +588,7 @@ func (r *ToolRegistry) callRead(args json.RawMessage) (*CallToolResult, error) {
 			return nil, err
 		}
 
-		if a.StripAnsi {
-			output = vterm.StripDefault(output)
-		}
-
-		result := map[string]interface{}{
-			"output":   output,
-			"position": pos,
-		}
-		data, _ := json.MarshalIndent(result, "", "  ")
-		return &CallToolResult{
-			Content: []ContentBlock{{Type: "text", Text: string(data)}},
-		}, nil
+		return outputResult(map[string]interface{}{}, output, pos, limit, a.StripAnsi, nil), nil
 	}
 
 	mode := daemon.ReadModeNew
@@ -616,39 +606,17 @@ func (r *ToolRegistry) callRead(args json.RawMessage) (*CallToolResult, error) {
 			WaitPattern: a.WaitPattern, SettleMs: settleMs, WaitPrompt: a.WaitPrompt, TimeoutSec: timeoutSec,
 		})
 
-		var warning string
-		if err != nil {
-			if output == "" {
-				return nil, err
-			}
-			warning = err.Error()
+		if err != nil && output == "" {
+			return nil, err
 		}
-
 		if a.Head > 0 || a.Tail > 0 {
 			output = daemon.LimitLines(output, a.Head, a.Tail)
 		}
-
-		if a.StripAnsi {
-			output = vterm.StripDefault(output)
-		}
-
-		result := map[string]interface{}{
-			"output":   output,
-			"position": pos,
-		}
-		if warning != "" {
-			result["warning"] = warning
-		}
-		data, _ := json.MarshalIndent(result, "", "  ")
-		return &CallToolResult{
-			Content: []ContentBlock{{Type: "text", Text: string(data)}},
-			IsError: warning != "",
-		}, nil
+		return outputResult(map[string]interface{}{}, output, pos, limit, a.StripAnsi, err), nil
 	}
 
 	var output string
 	var pos int
-	var err error
 	if a.Cursor != "" {
 		output, pos, err = r.client.ReadWithCursor(a.Name, mode, a.Cursor, a.Head, a.Tail)
 	} else {
@@ -658,18 +626,7 @@ func (r *ToolRegistry) callRead(args json.RawMessage) (*CallToolResult, error) {
 		return nil, err
 	}
 
-	if a.StripAnsi {
-		output = vterm.StripDefault(output)
-	}
-
-	result := map[string]interface{}{
-		"output":   output,
-		"position": pos,
-	}
-	data, _ := json.MarshalIndent(result, "", "  ")
-	return &CallToolResult{
-		Content: []ContentBlock{{Type: "text", Text: string(data)}},
-	}, nil
+	return outputResult(map[string]interface{}{}, output, pos, limit, a.StripAnsi, nil), nil
 }
 
 func (r *ToolRegistry) callList() (*CallToolResult, error) {
@@ -841,8 +798,5 @@ func (r *ToolRegistry) callSearch(args json.RawMessage) (*CallToolResult, error)
 		return nil, err
 	}
 
-	data, _ := json.MarshalIndent(resp, "", "  ")
-	return &CallToolResult{
-		Content: []ContentBlock{{Type: "text", Text: string(data)}},
-	}, nil
+	return searchResult(resp), nil
 }
