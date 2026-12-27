@@ -31,11 +31,16 @@ shelli provides persistent interactive shell sessions via PTY-backed processes m
 - `storage.go`: `OutputStorage` interface for pluggable backends
 - `storage_memory.go`: In-memory storage with circular buffer (default, 10MB limit)
 - `storage_file.go`: File-based persistent storage
+- `runtime.go`: Runtime directory checks, the daemon lock, and socket ownership
+- `process.go`: Command lookup in the caller's environment, process group signals, and exit codes
+- `pty.go`: PTY handle with bounded writes
+- `wait.go`, `client_wait.go`: Server and client side of blocking reads
 - `constants.go`: Shared constants (buffer sizes, timeouts)
 - Socket at `/tmp/shelli-{uid}/shelli.sock`, auto-started on first command
 
 **MCP Server** (`internal/mcp/`)
-- `server.go`: JSON-RPC stdio server implementing MCP protocol
+- `server.go`: JSON-RPC stdio server implementing MCP protocol. Tool calls for one session run in arrival order, other calls run in parallel
+- `output.go`: Size limits for `exec`, `read`, and `search` results
 - `tools.go`: Tool registry exposing 8 operations: create/exec/send/read/list/stop/kill/search
 - Started via `shelli daemon --mcp`
 
@@ -47,6 +52,7 @@ shelli provides persistent interactive shell sessions via PTY-backed processes m
 - `wait/`: Shared polling for silence, regex matches, and text prompts. The daemon supplies byte ranges for text and full frames for TUI sessions.
 - `vterm/`: VT terminal emulator wrapper using `charmbracelet/x/vt` (see `docs/TUI.md` for details)
   - `screen.go`: `Screen` wraps a thread-safe VT emulator with atomic version counter and terminal query response bridge. Used for TUI sessions (replaces raw byte storage + frame detection + terminal responder).
+  - `query.go`: Answers terminal queries (device attributes, cursor position) for sessions without a live screen. Programs such as fish block on them at startup.
   - `strip.go`: ANSI escape code removal. Detects cursor positioning sequences and uses a temporary VT emulator for correct rendering; falls back to fast regex stripping for simple output.
 - `escape/`: Escape sequence interpretation for raw mode
 
@@ -72,6 +78,9 @@ CLI and MCP use the same daemon client for waits. The client can still poll olde
 ### Key Design Decisions
 
 - **Daemon holds state**: PTY file descriptors can't be passed across processes, so a long-running daemon is required
+- **One daemon per runtime directory**: The daemon takes `daemon.lock` before it recovers sessions or touches the socket, and holds it for life. An auto-started daemon that loses the race exits quietly. A daemon from before the lock existed is detected with a ping
+- **Additive protocol**: A new client must work with a running old daemon, because a restart ends the user's sessions. Add fields, do not bump `ProtocolVersion`
+- **Caller context**: `create` sends the caller's directory and environment. The daemon's own environment is stale
 - **Two interfaces**: CLI commands for users/testing, MCP for AI agent integration
 - **Wait modes**: `--settle` waits for silence. `--wait` matches raw or ANSI-stripped output. `--wait-prompt` checks the cursor line after 300 ms of silence.
 - **Read position tracking**: Each session tracks where the last read ended
@@ -101,7 +110,6 @@ Plugin contents (all paths relative to the plugin root `.claude/`):
   - `shelli/SKILL.md`: Full command reference
   - `shelli-auto-detector/SKILL.md`: Pattern detection for automatic usage
   - `tui-test/SKILL.md`: Automated TUI app testing protocol
-  - `release/SKILL.md`: Release notes workflow
 
 The plugin teaches Claude when to use shelli (SSH, REPLs, databases, stateful workflows) and provides native tool integration via the bundled MCP server.
 

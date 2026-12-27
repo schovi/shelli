@@ -1,3 +1,8 @@
+---
+name: shelli
+description: "Drive persistent interactive terminal sessions with shelli (CLI or MCP). Use to run several commands in one SSH session, Python/Node/Ruby REPL, database CLI, debugger or stateful shell, to answer interactive prompts, or to operate a TUI such as vim, k9s or lazygit. Covers creating sessions, sending input, waiting for a prompt or pattern, and reading output."
+---
+
 # shelli - Persistent Interactive Shell Sessions
 
 shelli enables persistent interactive shell sessions (REPLs, SSH, database CLIs, etc.) that survive across CLI invocations. This skill provides comprehensive knowledge for using shelli effectively.
@@ -20,6 +25,8 @@ MCP tools map directly to CLI commands:
 - `shelli/kill` → `shelli kill`
 
 Use `wait_prompt: true` on MCP `exec` and `read` to wait for a text prompt.
+
+MCP `exec` and `read` return at most 50,000 bytes. When `truncated` is true, the middle is missing: use `search`, `head`, `tail`, or a larger `max_output_bytes`.
 
 If MCP tools are not available, use the Bash commands documented below.
 
@@ -50,7 +57,7 @@ shelli create <name> [flags]
 Flags:
 - `--cmd "command"`: Command to run (default: user's shell)
 - `--env KEY=VALUE`: Set environment variable (repeatable)
-- `--cwd /path`: Set working directory
+- `--cwd /path`: Set working directory (default: your current directory)
 - `--cols N`: Terminal columns (default: 80)
 - `--rows N`: Terminal rows (default: 24)
 - `--tui`: Enable TUI mode (auto-truncate buffer on frame boundaries)
@@ -199,7 +206,7 @@ Shows name, PID, command, created time, running status.
 shelli info <name> [--json]
 ```
 
-Shows detailed session information: name, state, pid, command, created_at, stopped_at (if stopped), uptime, buffer size, read position, terminal dimensions.
+Shows detailed session information: name, state, pid, command, created_at, stopped_at and exit_code (if stopped), uptime, buffer size, read position, terminal dimensions.
 
 ### clear - Clear output buffer
 
@@ -239,7 +246,7 @@ shelli kill <name> [--json]
 
 Terminates the session and cleans up all resources (output and metadata).
 
-## Escape Sequences (for send --raw)
+## Escape Sequences (for send)
 
 | Sequence | Character | Description |
 |----------|-----------|-------------|
@@ -523,17 +530,17 @@ If commands timeout:
 1. Increase `--timeout` value
 2. Check if the session is still running (`shelli list`)
 3. Try reading current output (`shelli read <name> --all`)
-4. Send Ctrl+C to interrupt (`shelli send <name> "\x03" --raw`)
+4. Send Ctrl+C to interrupt (`shelli send <name> "\x03"`)
 
 ### Stuck Sessions
 
 ```bash
 # Interrupt current command
-shelli send session "\x03" --raw
+shelli send session "\x03"
 shelli read session --settle 500
 
 # If still stuck, send EOF
-shelli send session "\x04" --raw
+shelli send session "\x04"
 
 # Force kill as last resort
 shelli kill session

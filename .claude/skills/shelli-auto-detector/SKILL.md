@@ -1,3 +1,8 @@
+---
+name: shelli-auto-detector
+description: "Decide when a task needs a persistent shelli session instead of one-shot shell commands. Use when the user mentions SSH to a server, a REPL, a database CLI, a debugger, an interactive installer, a long-running process to interact with, or work that depends on earlier shell state."
+---
+
 # shelli Auto-Detector
 
 This skill enables automatic detection of when shelli should be used instead of regular Bash commands. When you detect a pattern that requires persistent sessions, proactively use shelli without waiting for explicit instruction.

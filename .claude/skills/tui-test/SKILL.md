@@ -1,3 +1,8 @@
+---
+name: tui-test
+description: "Test how well shelli drives TUI applications, with a scored protocol for each app. Use only when working on the shelli repository itself, after changes to TUI sessions, snapshots or the terminal emulator."
+---
+
 # TUI Testing Skill
 
 Comprehensive TUI app testing for shelli. Validates create, baseline read, snapshot, snapshot consistency, follow mode, keyboard input, resize, and cleanup across 20 TUI applications using a parallel team of agents.

@@ -99,6 +99,10 @@ Once connected, Claude can call these operations:
 
 Use `wait_prompt: true` on MCP `exec` and `read` for text prompts.
 
+`exec` and `read` return at most 50,000 bytes of output, so a long log does not fill the agent's context. The middle is left out and `truncated` is set. Raise the limit with `max_output_bytes`, or use `search`, which returns up to 200 matches.
+
+Calls for one session run in order. Calls for different sessions run in parallel.
+
 ### Team setup
 
 To enable shelli for an entire project, commit this to the project's `.claude/settings.json`. Teammates get the marketplace and plugin automatically:
@@ -145,6 +149,42 @@ User: "Start Python and help me explore this CSV"
 Claude: [creates python3 session, imports pandas, loads file interactively]
 ```
 
+## Other agents and your own tools
+
+shelli is one static binary. Anything that speaks MCP or can run a command can use it.
+
+**MCP clients** (Codex, Cursor, Gemini CLI, opencode, and others) start the server with `shelli daemon --mcp`:
+
+```bash
+codex mcp add shelli -- shelli daemon --mcp
+```
+
+Most other clients take the JSON form:
+
+```json
+{ "mcpServers": { "shelli": { "command": "shelli", "args": ["daemon", "--mcp"] } } }
+```
+
+**Skills only**, for agents that run shell commands:
+
+```bash
+npx skills add schovi/shelli --skill shelli
+```
+
+**Scripts and custom agents** in any language can call the CLI with `--json`:
+
+```bash
+shelli create py --cmd python3 --json
+shelli read py --wait-prompt --json
+shelli exec py "print(6 * 7)" --wait-prompt --strip-ansi --json
+```
+
+**Shared sessions.** The daemon owns the sessions, not the agent. A session survives an agent restart, and several agents on one machine can use it. Give each reader its own `--cursor` so that nobody consumes another's output:
+
+```bash
+shelli read server --cursor reviewer
+```
+
 ## Commands
 
 ### create
@@ -163,6 +203,8 @@ Flags:
 - `--rows N` - Terminal rows (default: 24)
 - `--tui` - Enable TUI mode (auto-truncate buffer on frame boundaries)
 - `--json` - Output as JSON
+
+A session starts in your current directory with your current environment. `--cwd` and `--env` override them.
 
 Examples:
 ```bash
@@ -330,7 +372,7 @@ Get detailed information about a session.
 shelli info <name> [--json]
 ```
 
-Shows: name, state, pid, command, created_at, stopped_at (if stopped), uptime, buffer size, read position, terminal dimensions.
+Shows: name, state, pid, command, created_at, stopped_at and exit_code (if stopped), uptime, buffer size, read position, terminal dimensions. `output_error` appears when shelli could not save output. The exit code is 128 plus the signal number for a process ended by a signal.
 
 ### clear
 
@@ -366,7 +408,7 @@ Stop a running session but keep output accessible.
 shelli stop <name> [--json]
 ```
 
-The process is terminated (SIGTERM → SIGKILL) but:
+The process and its children are terminated (SIGTERM → SIGHUP → SIGKILL) but:
 - Output remains readable via `read` and `search`
 - Session stays in `list` with state `stopped`
 - Use `kill` to fully remove
@@ -521,7 +563,8 @@ shelli uses a daemon process to maintain PTY handles across CLI invocations:
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
-- First CLI command auto-starts the daemon if not running
+- First CLI command auto-starts the daemon if not running. It keeps running after that terminal closes
+- One daemon runs per user. After an upgrade, the old daemon keeps its sessions and serves new clients until you stop it
 - Daemon manages PTY handles and session state
 - Sessions are shared between MCP and CLI
 - Output stored in files (default) or memory, with read position tracking
