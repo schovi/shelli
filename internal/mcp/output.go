@@ -2,41 +2,28 @@ package mcp
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/schovi/shelli/internal/daemon"
 	"github.com/schovi/shelli/internal/vterm"
+	"github.com/schovi/shelli/internal/wait"
 )
 
 const defaultMaxOutputBytes = 50000
 const maxSearchMatches = 200
 
-var maxOutputBytesSchema = map[string]interface{}{
-	"type":        "integer",
-	"minimum":     1,
-	"default":     defaultMaxOutputBytes,
-	"description": "Maximum output text bytes, measured before JSON escaping. If the limit is smaller than the omission notice, the notice still appears.",
-}
-
-func parseOutputLimit(value json.RawMessage) (int, error) {
-	if len(value) == 0 {
-		return defaultMaxOutputBytes, nil
-	}
-	var limit int
-	if err := json.Unmarshal(value, &limit); err != nil || limit <= 0 {
-		return 0, fmt.Errorf("max_output_bytes must be a positive integer")
-	}
-	return limit, nil
-}
+var trailingSpace = regexp.MustCompile(`(?m)[ \t]+$|[ \t\n]+\z`)
 
 func truncateOutput(output string, limit int) (string, bool) {
 	if len(output) <= limit {
 		return output, false
 	}
 
-	const notice = "[... %d bytes omitted. Use search, or read with head/tail or a larger max_output_bytes ...]"
+	const notice = "[... %d bytes omitted. Use read with search, head, tail, or a larger max_output_bytes ...]"
 	budget := max(0, limit-len(fmt.Sprintf(notice, len(output)))-2)
 	head := budget / 5
 	tail := len(output) - (budget - head)
@@ -66,35 +53,64 @@ func truncateOutput(output string, limit int) (string, bool) {
 	return text, true
 }
 
-func outputResult(fields map[string]interface{}, output string, position, limit int, stripAnsi bool, warning error) *CallToolResult {
-	if stripAnsi {
-		output = vterm.StripDefault(output)
-	}
-	output, truncated := truncateOutput(output, limit)
-	fields["output"] = output
-	fields["position"] = position
-	if truncated {
-		fields["truncated"] = true
-	}
-	if warning != nil {
-		fields["warning"] = warning.Error()
-	}
-	data, _ := json.MarshalIndent(fields, "", "  ")
-	return &CallToolResult{
-		Content: []ContentBlock{{Type: "text", Text: string(data)}},
-		IsError: warning != nil,
-	}
+func textResult(text string) *CallToolResult {
+	return &CallToolResult{Content: []ContentBlock{{Type: "text", Text: text}}}
 }
 
-func searchResult(response *daemon.SearchResponse) *CallToolResult {
-	result := struct {
-		daemon.SearchResponse
-		Truncated bool `json:"truncated,omitempty"`
-	}{SearchResponse: *response}
-	if len(result.Matches) > maxSearchMatches {
-		result.Matches = result.Matches[:maxSearchMatches]
-		result.Truncated = true
+func jsonResult(value any) *CallToolResult {
+	data, _ := json.Marshal(value)
+	return textResult(string(data))
+}
+
+func outputResult(output string, limit int, stripAnsi bool, note error) *CallToolResult {
+	if stripAnsi {
+		output = trailingSpace.ReplaceAllString(vterm.StripDefault(output), "")
 	}
-	data, _ := json.MarshalIndent(result, "", "  ")
-	return &CallToolResult{Content: []ContentBlock{{Type: "text", Text: string(data)}}}
+	output, _ = truncateOutput(output, limit)
+	if output == "" {
+		output = "[no new output]"
+	}
+	result := textResult(output)
+	if note != nil {
+		// A separate block keeps shelli's words apart from the program's output.
+		text := fmt.Sprintf("[%v. The program may still run or wait for input. Use read with settle_ms or wait_pattern to get more.]", note)
+		if errors.Is(note, wait.ErrSessionExited) {
+			text = fmt.Sprintf("[%v]", note)
+		}
+		result.Content = append(result.Content, ContentBlock{Type: "text", Text: text})
+	}
+	return result
+}
+
+// formatMatches uses the grep layout: "12:" marks a match and "11-" marks context.
+func formatMatches(response *daemon.SearchResponse) string {
+	var text strings.Builder
+	matches := response.Matches[:min(len(response.Matches), maxSearchMatches)]
+	last := 0
+	for index, match := range matches {
+		first := match.LineNumber - len(match.Before)
+		if last > 0 && first > last+1 {
+			text.WriteString("--\n")
+		}
+		for i, line := range match.Before {
+			if first+i > last {
+				fmt.Fprintf(&text, "%d-%s\n", first+i, strings.TrimRight(line, "\r"))
+			}
+		}
+		fmt.Fprintf(&text, "%d:%s\n", match.LineNumber, strings.TrimRight(match.Line, "\r"))
+		last = match.LineNumber
+		for i, line := range match.After {
+			if index+1 < len(matches) && match.LineNumber+i+1 >= matches[index+1].LineNumber {
+				break
+			}
+			fmt.Fprintf(&text, "%d-%s\n", match.LineNumber+i+1, strings.TrimRight(line, "\r"))
+			last = match.LineNumber + i + 1
+		}
+	}
+	fmt.Fprintf(&text, "[%d matches", response.TotalMatches)
+	if response.TotalMatches > len(matches) {
+		fmt.Fprintf(&text, ", first %d shown", len(matches))
+	}
+	text.WriteString("]")
+	return text.String()
 }

@@ -72,6 +72,7 @@ type InitializeResult struct {
 		Name    string `json:"name"`
 		Version string `json:"version"`
 	} `json:"serverInfo"`
+	Instructions string `json:"instructions"`
 }
 
 type ToolsListResult struct {
@@ -82,6 +83,7 @@ type ToolDef struct {
 	Name        string                 `json:"name"`
 	Description string                 `json:"description"`
 	InputSchema map[string]interface{} `json:"inputSchema"`
+	Annotations map[string]bool        `json:"annotations,omitempty"`
 }
 
 type CallToolParams struct {
@@ -291,6 +293,7 @@ func (s *Server) handleInitialize(req *Request) {
 	}
 	result.ServerInfo.Name = "shelli"
 	result.ServerInfo.Version = s.version
+	result.Instructions = instructions
 
 	s.sendResult(req.ID, result)
 }

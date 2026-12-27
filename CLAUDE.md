@@ -40,8 +40,8 @@ shelli provides persistent interactive shell sessions via PTY-backed processes m
 
 **MCP Server** (`internal/mcp/`)
 - `server.go`: JSON-RPC stdio server implementing MCP protocol. Tool calls for one session run in arrival order, other calls run in parallel
-- `output.go`: Size limits for `exec`, `read`, and `search` results
-- `tools.go`: Tool registry exposing 8 operations: create/exec/send/read/list/stop/kill/search
+- `output.go`: Plain-text results, size limits, and the grep layout of search results
+- `tools.go`: Six tools: create/exec/send/read/list/manage. Every conversation pays for the definitions, so a test limits their size
 - Started via `shelli daemon --mcp`
 
 **CLI** (`cmd/`)
@@ -92,6 +92,9 @@ CLI and MCP use the same daemon client for waits. The client can still poll olde
 - **VT emulator response bridge**: The emulator automatically handles terminal capability queries (DA1, DA2, DSR, etc.) and writes responses to its internal pipe. A `ReadResponses` goroutine drains them into a bounded queue. A separate goroutine writes them to the PTY master.
 - **Snapshot read**: `--snapshot` triggers a resize cycle (SIGWINCH) to force a full TUI redraw, waits for the emulator version to settle, then reads `screen.String()` (plain text). No storage clearing or frame detection needed.
 - **Per-consumer cursors**: Optional `cursor` parameter on read operations. Each named cursor tracks its own read position (byte offset for non-TUI, version counter for TUI), allowing multiple consumers to tail the same session independently. Without a cursor, the global `ReadPos` is used (backward compatible).
+- **MCP waits**: `exec` and `send` return at a prompt, or after a silence with a note. `wait.Config` combines `SettleMs` with `WaitPrompt` or `Pattern` for this. CLI flags stay exclusive
+- **Echoed input**: A pattern does not match the typed command that the terminal echoes
+- **Keys in TUI sessions**: The daemon rewrites arrow, Home and End keys when the app set application cursor mode, and sends Enter as a carriage return
 - **Wait positions**: The daemon records the output position before each input. A blocking read starts at the later of that position and its read cursor. Prompt waits start at the last input.
 - **Size endpoint**: The `size` action returns the buffer byte count or TUI version and session state. Waits fetch output when the position changes or the session stops.
 

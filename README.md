@@ -83,23 +83,18 @@ If it reports an error instead, the `shelli` binary is most likely not on your `
 
 Once connected, Claude can call these operations:
 
-| Tool | Description |
-|------|-------------|
-| `create` | Create a new session |
-| `exec` | Send input and wait for output (primary tool) |
-| `send` | Send input without waiting |
-| `read` | Read session output |
-| `search` | Search output buffer with regex |
-| `list` | List all sessions |
-| `info` | Get detailed session info |
-| `clear` | Clear output buffer |
-| `resize` | Change terminal dimensions |
-| `stop` | Stop session, keep output accessible |
-| `kill` | Stop and delete session |
+| Tool | What it does |
+|------|--------------|
+| `create` | Start a session |
+| `exec` | Type a line, press Enter, return the output |
+| `send` | Send keystrokes, return the resulting output or screen |
+| `read` | Return new output, all output, the first or last lines, or lines that match `search` |
+| `list` | List sessions, or show one in detail |
+| `manage` | `stop`, `kill`, `clear`, or `resize` a session |
 
-Use `wait_prompt: true` on MCP `exec` and `read` for text prompts.
+`exec` and `send` return when the prompt is back. Without a prompt they return after `settle_ms` of silence (2000 for `exec`, 500 for `send`) and say so, because the program may still run or wait for an answer. Raise `settle_ms` for slow, quiet commands, or set `wait_pattern` to wait for a regex. `read` waits only when you set one of them.
 
-`exec` and `read` return at most 50,000 bytes of output, so a long log does not fill the agent's context. The middle is left out and `truncated` is set. Raise the limit with `max_output_bytes`, or use `search`, which returns up to 200 matches.
+Results are plain text without colors. Output over 50,000 bytes loses its middle: use `search`, `head`, `tail`, or a larger `max_output_bytes`. `search` returns up to 200 matches.
 
 Calls for one session run in order. Calls for different sessions run in parallel.
 
@@ -273,19 +268,7 @@ shelli send myshell "\x04"              # send Ctrl+D (EOF)
 shelli send myshell "y"                 # send 'y' without newline
 ```
 
-**MCP: Special characters and `input_base64`**
-
-When using MCP tools, characters like `!` can cause bash history expansion issues. For inputs with special characters or binary data, use `input_base64`:
-
-```json
-// Avoids bash escaping issues with "!"
-{"name": "session", "input_base64": "SGVsbG8gWmVwaHlyIQ=="}
-```
-
-The `inputs` array is preferred for multi-step sequences (e.g., message + Enter):
-```json
-{"name": "session", "inputs": ["Hello", "\r"]}
-```
+In a `--tui` session, arrow, Home and End keys get the codes that the app asked for, as in a real terminal. The Enter that `exec` adds is a carriage return there.
 
 ### read
 

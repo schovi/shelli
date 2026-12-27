@@ -7,28 +7,36 @@ description: "Drive persistent interactive terminal sessions with shelli (CLI or
 
 shelli enables persistent interactive shell sessions (REPLs, SSH, database CLIs, etc.) that survive across CLI invocations. This skill provides comprehensive knowledge for using shelli effectively.
 
-## MCP Integration
+## MCP tools
 
-**If MCP shelli tools are available** (check for `shelli/create`, `shelli/exec`, etc.), prefer using them over Bash commands. MCP tools provide structured responses and better error handling.
+**If the shelli MCP tools are available, use them** and not the Bash commands below.
 
-MCP tools map directly to CLI commands:
-- `shelli/create` → `shelli create`
-- `shelli/exec` → `shelli exec`
-- `shelli/send` → `shelli send`
-- `shelli/read` → `shelli read`
-- `shelli/search` → `shelli search`
-- `shelli/list` → `shelli list`
-- `shelli/info` → `shelli info`
-- `shelli/clear` → `shelli clear`
-- `shelli/resize` → `shelli resize`
-- `shelli/stop` → `shelli stop`
-- `shelli/kill` → `shelli kill`
+| Tool | What it does |
+|------|--------------|
+| `create` | Start a session |
+| `exec` | Type a line, press Enter, return the output |
+| `send` | Send keystrokes, return the resulting output or screen |
+| `read` | Return new output, all output, the first or last lines, or lines that match `search` |
+| `list` | List sessions, or show one in detail |
+| `manage` | `stop`, `kill`, `clear`, or `resize` a session |
 
-Use `wait_prompt: true` on MCP `exec` and `read` to wait for a text prompt.
+`exec` and `send` return when the prompt is back. Without a prompt they return after `settle_ms` of silence (2000 for `exec`, 500 for `send`) and say so, because the program may still run or wait for an answer. Raise `settle_ms` for slow, quiet commands, or set `wait_pattern` to wait for a regex. `read` waits only when you set one of them.
 
-MCP `exec` and `read` return at most 50,000 bytes. When `truncated` is true, the middle is missing: use `search`, `head`, `tail`, or a larger `max_output_bytes`.
+Typical flow:
 
-If MCP tools are not available, use the Bash commands documented below.
+```json
+create  {"name": "db", "command": "psql -d mydb"}
+exec    {"name": "db", "input": "SELECT count(*) FROM users;"}
+send    {"name": "db", "inputs": ["\\x03"]}
+manage  {"name": "db", "action": "kill"}
+```
+
+Full-screen apps need `"tui": true` on `create`. Then `send` returns the new screen:
+
+```json
+create  {"name": "ed", "command": "vim notes.txt", "tui": true}
+send    {"name": "ed", "inputs": ["i", "hello", "\\e", ":wq", "\\r"]}
+```
 
 ## When to Use shelli
 
@@ -44,7 +52,6 @@ Use shelli instead of regular Bash when you need:
 Do NOT use shelli for:
 - One-off commands that don't need state (`ls`, `cat file.txt`, `git status`)
 - Commands that complete immediately and don't require follow-up
-- TUI applications (vim, htop, k9s) without `--tui` flag and `--follow` mode (see TUI Applications section in Limitations)
 
 ## Commands Reference
 
@@ -60,7 +67,7 @@ Flags:
 - `--cwd /path`: Set working directory (default: your current directory)
 - `--cols N`: Terminal columns (default: 80)
 - `--rows N`: Terminal rows (default: 24)
-- `--tui`: Enable TUI mode (auto-truncate buffer on frame boundaries)
+- `--tui`: Keep the current screen of a full-screen app, not a log
 - `--json`: Output session info as JSON
 
 Examples:
@@ -272,116 +279,6 @@ Terminates the session and cleans up all resources (output and metadata).
 | `\x15` | Ctrl+U | Kill line (clear current input) |
 | `\x17` | Ctrl+W | Kill word (delete previous word) |
 
-## Handling Complex Input (MCP)
-
-When using MCP tools via `mcp-cli`, input goes through two escaping layers:
-1. **Shell escaping** - for the bash command itself
-2. **JSON escaping** - for the JSON string value
-
-### JSON Escaping Rules
-
-In JSON strings, these characters MUST be escaped:
-- `"` → `\"`
-- `\` → `\\` (CRITICAL: bare backslashes cause "Invalid escape character" errors)
-- newline → `\n`
-- tab → `\t`
-
-### Recommended: Use stdin mode (heredoc)
-
-For complex input, use heredoc with stdin mode to avoid the shell escaping layer:
-
-```bash
-mcp-cli call shelli/send - <<'EOF'
-{
-  "name": "session",
-  "input": "print(\"Hello\\nWorld\")"
-}
-EOF
-```
-
-Note: Only JSON escaping needed inside heredoc - no shell escaping layer.
-
-### Common Pitfalls
-
-- `\!`, `\$`, `\@` are NOT valid JSON escapes → use `\\!`, `\\$`, `\\@` or just `!`, `$`, `@`
-- Single quotes in bash don't prevent JSON escaping requirements
-- Nested quotes need double escaping: `"say \"hi\""`
-
-### Examples
-
-Simple command (inline JSON works fine):
-```bash
-mcp-cli call shelli/send '{"name": "sh", "input": "ls -la"}'
-```
-
-Python with quotes (use heredoc):
-```bash
-mcp-cli call shelli/send - <<'EOF'
-{"name": "py", "input": "print(\"hello\")"}
-EOF
-```
-
-SQL with quotes (use heredoc):
-```bash
-mcp-cli call shelli/send - <<'EOF'
-{"name": "db", "input": "SELECT * FROM users WHERE name = 'O''Brien'"}
-EOF
-```
-
-### Fallback: Base64 Encoding
-
-When escaping becomes unmanageable (deeply nested quotes, binary data), use `input_base64`:
-
-```bash
-# Original: print("Hello\nWorld")
-# Base64: cHJpbnQoIkhlbGxvXG5Xb3JsZCIp
-mcp-cli call shelli/send '{"name": "py", "input_base64": "cHJpbnQoIkhlbGxvXG5Xb3JsZCIp"}'
-```
-
-Trade-off: 33% larger payload, but eliminates all escaping complexity.
-
-Note: `input` and `input_base64` are mutually exclusive - use one or the other.
-
-## Multi-Input: Use `inputs` Array for Sequences
-
-When sending content followed by Enter/Return or any multi-step input, **always use the `inputs` array** in a single MCP call. This is more efficient than multiple separate calls.
-
-### When to Use `inputs`
-
-```json
-// CORRECT - single call, two PTY writes
-{"name": "session", "inputs": ["Hello Zephyr!", "\r"]}
-
-// WRONG - wastes tokens on two calls
-{"name": "session", "input": "Hello Zephyr!"}  // first call
-{"name": "session", "input": "\r"}              // second call
-```
-
-### Common Patterns
-
-| Scenario | MCP JSON |
-|----------|----------|
-| Message + Enter | `{"inputs": ["your message", "\r"]}` |
-| Command + confirmation | `{"inputs": ["rm -i file.txt", "\r", "y", "\r"]}` |
-| Multi-line input | `{"inputs": ["line1", "\r", "line2", "\r"]}` |
-| Password entry | `{"inputs": ["password123", "\r"]}` |
-
-### Why This Matters
-
-- **Efficiency**: One API call instead of two (or more)
-- **Correctness**: TUI apps often need Enter as a separate PTY write event
-- **Token savings**: Less overhead per interaction
-
-### CLI Equivalent
-
-The CLI already supports this pattern with multiple arguments:
-
-```bash
-shelli send session "message" "\r"
-```
-
-This sends `"message"` and `"\r"` as separate writes, matching the MCP `inputs` behavior.
-
 ## Best Practices
 
 ### Prompt waits
@@ -561,49 +458,27 @@ shelli create session --cmd "command"
 - **Daemon-based**: First command auto-starts daemon if not running
 - **PTY-backed**: Sessions use pseudo-terminals for full terminal emulation
 - **Output buffering**: All output is buffered with position tracking
-- **Socket communication**: CLI talks to daemon via Unix socket (`~/.shelli/shelli.sock`)
+- **Socket communication**: CLI talks to daemon via Unix socket (`/tmp/shelli-{uid}/shelli.sock`)
 - **Max output**: Default 10MB buffer per session (configurable via daemon `--max-output`)
 - **Per-consumer cursors**: `--cursor` flag (or MCP `cursor` param) allows multiple consumers to independently track read positions on the same session
 
-## Limitations
+## Full-screen apps
 
-### TUI Applications - Now Supported
-
-shelli supports TUI applications using `--follow` mode for continuous streaming, `--tui` mode for reduced storage, and `--snapshot` for clean frame capture:
+Create the session with `--tui`. A terminal emulator then keeps the current screen, and `read` returns it:
 
 ```bash
 shelli create mon --cmd "btop" --tui
-shelli read mon --follow              # streams output, renders TUI
-shelli read mon --snapshot --strip-ansi  # force redraw, get clean frame
-shelli resize mon --cols 150 --rows 50   # resize works too
+shelli read mon --strip-ansi             # current screen
+shelli send mon "\e[B" "\r"              # Down, then Enter
+shelli read mon --snapshot --strip-ansi  # resize to force a redraw, then read
+shelli read mon --follow                 # stream the screen for a person
 ```
 
-**TUI Mode (`--tui` flag):**
+- `--snapshot` sends a resize. Some apps treat it as a key press
+- A `--tui` session has no scrollback
+- Mouse input is not supported
 
-When enabled, shelli uses multiple detection strategies to identify frame boundaries:
-
-| Strategy | Trigger | Coverage |
-|----------|---------|----------|
-| Screen clear | ESC[2J, ESC[?1049h, ESC c | vim, less, nano |
-| Sync mode | ESC[?2026h (begin) | Claude Code, modern terminals |
-| Cursor home | ESC[1;1H (with reset) | k9s, btm, htop |
-| Size cap | Buffer > 100KB after frame | Fallback after frame detection |
-
-This reduces storage from ~50MB to ~2KB for typical TUI sessions.
-
-Use `--tui` for apps that frequently redraw the screen (vim, htop, btop, k9s). Do not use for apps where you need to preserve scrollback history.
-
-**What works well:**
-- System monitors: `btop`, `htop`, `k9s`
-- Dashboards and status displays
-- Most TUIs using standard terminal escape sequences
-
-**Limited support:**
-- Text editors (`vim`, `nano`) - display works but interaction is impractical
-- Apps with complex mouse handling may behave unexpectedly
-- Some apps may not respond to resize signals
-
-### Line-Based TUI Applications
+### Chat-style apps
 
 Some TUI apps use line-based input/output and work with shelli, but may need special handling:
 

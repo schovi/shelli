@@ -239,7 +239,6 @@ func TestCancelledReadPreservesFutureOutput(t *testing.T) {
 		}
 		return result, err
 	})
-	tools.register("read", "", nil, tools.callRead)
 	input, writer := io.Pipe()
 	defer writer.Close()
 	output := make(responseLines, 10)
@@ -254,35 +253,22 @@ func TestCancelledReadPreservesFutureOutput(t *testing.T) {
 		t.Fatal("pattern read did not start")
 	}
 	_, _ = io.WriteString(writer, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"wait"}}
-{"jsonrpc":"2.0","id":"send","method":"tools/call","params":{"name":"send","arguments":{"name":"one","input":"TOKEN\n"}}}
+{"jsonrpc":"2.0","id":"send","method":"tools/call","params":{"name":"send","arguments":{"name":"one","inputs":["TOKEN\n"]}}}
 `)
 	select {
 	case line := <-output:
-		if !strings.Contains(line, `"id":"send"`) || strings.Contains(line, `"isError":true`) {
+		if !strings.Contains(line, `"id":"send"`) || !strings.Contains(line, "TOKEN") {
 			t.Fatalf("unexpected send response: %s", line)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("send after cancellation did not return")
 	}
-	for deadline := time.Now().Add(time.Second); ; time.Sleep(10 * time.Millisecond) {
-		text, _, err := client.Read("one", daemon.ReadModeAll, 0, 0)
-		if err != nil || time.Now().After(deadline) {
-			t.Fatalf("waiting for TOKEN: %q, %v", text, err)
-		}
-		if strings.Contains(text, "TOKEN") {
-			break
-		}
-	}
-	_, _ = io.WriteString(writer, `{"jsonrpc":"2.0","id":"plain","method":"tools/call","params":{"name":"read","arguments":{"name":"one"}}}`+"\n")
 	_ = writer.Close()
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if len(output) != 1 {
-		t.Fatalf("expected one plain read response, got %d", len(output))
-	}
-	if line := <-output; !strings.Contains(line, `"id":"plain"`) || !strings.Contains(line, "TOKEN") {
-		t.Fatalf("plain read lost TOKEN: %s", line)
+	if len(output) != 0 {
+		t.Fatalf("cancelled read answered: %s", <-output)
 	}
 }
 

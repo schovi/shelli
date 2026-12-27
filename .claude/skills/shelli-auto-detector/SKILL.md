@@ -280,28 +280,18 @@ shelli kill session
 shelli create session --cmd "original-command"
 ```
 
-## Integration with MCP
+## MCP tools
 
-**Check for MCP shelli tools first** (e.g., `shelli/create`, `shelli/exec`). If available, prefer them:
+If the shelli MCP tools are available, use them and not Bash:
 
-| MCP Tool | Equivalent Bash |
-|----------|-----------------|
-| `shelli/create {"name": "py", "command": "python3"}` | `shelli create py --cmd "python3"` |
-| `shelli/exec {"name": "py", "input": "x = 1", "wait_prompt": true}` | `shelli exec py "x = 1" --wait-prompt` |
-| `shelli/send {"name": "py", "input": "\\x03"}` | `shelli send py "\\x03"` |
-| `shelli/send {"name": "py", "inputs": ["msg", "\\r"]}` | `shelli send py "msg" "\\r"` |
-| `shelli/read {"name": "py", "all": true, "strip_ansi": true}` | `shelli read py --all --strip-ansi` |
-| `shelli/list {}` | `shelli list` |
-| `shelli/kill {"name": "py"}` | `shelli kill py` |
-
-MCP advantages:
-- Structured JSON responses (easier to parse)
-- Better error handling
-- Direct tool integration
-
-Bash fallback:
-- Works without MCP configuration
-- More flexible for complex shell scripting
+| MCP tool | Bash |
+|----------|------|
+| `create {"name": "py", "command": "python3"}` | `shelli create py --cmd "python3"` |
+| `exec {"name": "py", "input": "x = 1"}` | `shelli exec py "x = 1" --wait-prompt --strip-ansi` |
+| `send {"name": "py", "inputs": ["\\x03"]}` | `shelli send py "\x03"` |
+| `read {"name": "py", "all": true}` | `shelli read py --all --strip-ansi` |
+| `list {}` | `shelli list` |
+| `manage {"name": "py", "action": "kill"}` | `shelli kill py` |
 
 ## Examples of Automatic Detection
 
