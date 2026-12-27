@@ -1,3 +1,7 @@
+---
+description: "Use a persistent shelli session for this task"
+---
+
 # /shelli - Force Persistent Session Usage
 
 <command-name>shelli</command-name>

@@ -1,6 +1,7 @@
 package wait
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -9,8 +10,8 @@ import (
 
 func TestForOutput_PatternMatch(t *testing.T) {
 	output := "loading...\nready\n"
-	readFn := func() (string, int, error) {
-		return output, len(output), nil
+	readFn := func(start int) (Output, error) {
+		return rangeFixture(output, len(output), start), nil
 	}
 
 	cfg := Config{
@@ -19,7 +20,7 @@ func TestForOutput_PatternMatch(t *testing.T) {
 		StartPosition: 0,
 	}
 
-	got, pos, err := ForOutput(readFn, cfg)
+	got, pos, err := ForOutput(context.Background(), readFn, cfg)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -32,8 +33,8 @@ func TestForOutput_PatternMatch(t *testing.T) {
 }
 
 func TestForOutput_PatternTimeout(t *testing.T) {
-	readFn := func() (string, int, error) {
-		return "waiting...", 10, nil
+	readFn := func(start int) (Output, error) {
+		return rangeFixture("waiting...", 10, start), nil
 	}
 
 	cfg := Config{
@@ -43,7 +44,7 @@ func TestForOutput_PatternTimeout(t *testing.T) {
 		PollInterval:  10 * time.Millisecond,
 	}
 
-	_, _, err := ForOutput(readFn, cfg)
+	_, _, err := ForOutput(context.Background(), readFn, cfg)
 	if err == nil {
 		t.Fatal("expected timeout error")
 	}
@@ -54,9 +55,9 @@ func TestForOutput_PatternTimeout(t *testing.T) {
 
 func TestForOutput_SettleMode(t *testing.T) {
 	callCount := 0
-	readFn := func() (string, int, error) {
+	readFn := func(start int) (Output, error) {
 		callCount++
-		return "output", 6, nil
+		return rangeFixture("output", 6, start), nil
 	}
 
 	cfg := Config{
@@ -66,7 +67,7 @@ func TestForOutput_SettleMode(t *testing.T) {
 		PollInterval:  10 * time.Millisecond,
 	}
 
-	got, pos, err := ForOutput(readFn, cfg)
+	got, pos, err := ForOutput(context.Background(), readFn, cfg)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -79,8 +80,8 @@ func TestForOutput_SettleMode(t *testing.T) {
 }
 
 func TestForOutput_InvalidPattern(t *testing.T) {
-	readFn := func() (string, int, error) {
-		return "test", 4, nil
+	readFn := func(start int) (Output, error) {
+		return rangeFixture("test", 4, start), nil
 	}
 
 	cfg := Config{
@@ -88,7 +89,7 @@ func TestForOutput_InvalidPattern(t *testing.T) {
 		TimeoutSec: 1,
 	}
 
-	_, _, err := ForOutput(readFn, cfg)
+	_, _, err := ForOutput(context.Background(), readFn, cfg)
 	if err == nil {
 		t.Fatal("expected error for invalid pattern")
 	}
@@ -99,8 +100,8 @@ func TestForOutput_InvalidPattern(t *testing.T) {
 
 func TestForOutput_ReadError(t *testing.T) {
 	readErr := errors.New("read failed")
-	readFn := func() (string, int, error) {
-		return "", 0, readErr
+	readFn := func(int) (Output, error) {
+		return Output{}, readErr
 	}
 
 	cfg := Config{
@@ -108,7 +109,7 @@ func TestForOutput_ReadError(t *testing.T) {
 		TimeoutSec: 1,
 	}
 
-	_, _, err := ForOutput(readFn, cfg)
+	_, _, err := ForOutput(context.Background(), readFn, cfg)
 	if !errors.Is(err, readErr) {
 		t.Errorf("expected read error, got %v", err)
 	}
@@ -116,8 +117,8 @@ func TestForOutput_ReadError(t *testing.T) {
 
 func TestForOutput_StartPositionOffset(t *testing.T) {
 	output := "old outputnew output"
-	readFn := func() (string, int, error) {
-		return output, len(output), nil
+	readFn := func(start int) (Output, error) {
+		return rangeFixture(output, len(output), start), nil
 	}
 
 	cfg := Config{
@@ -126,7 +127,7 @@ func TestForOutput_StartPositionOffset(t *testing.T) {
 		StartPosition: 10,
 	}
 
-	got, _, err := ForOutput(readFn, cfg)
+	got, _, err := ForOutput(context.Background(), readFn, cfg)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -141,38 +142,14 @@ func TestForOutput_DefaultPollInterval(t *testing.T) {
 	}
 }
 
-func TestForOutput_StartPositionExceedsOutput_NoPanic(t *testing.T) {
-	readFn := func() (string, int, error) {
-		return "hello", 100, nil
-	}
-
-	cfg := Config{
-		SettleMs:      50,
-		TimeoutSec:    1,
-		StartPosition: 50,
-		PollInterval:  10 * time.Millisecond,
-	}
-
-	got, pos, err := ForOutput(readFn, cfg)
-	if err != nil {
-		t.Fatalf("unexpected error (should not panic): %v", err)
-	}
-	if got != "" {
-		t.Errorf("expected empty output when StartPosition exceeds length, got %q", got)
-	}
-	if pos != 100 {
-		t.Errorf("expected position 100, got %d", pos)
-	}
-}
-
 func TestForOutput_PositionRegression_Settle(t *testing.T) {
 	callCount := 0
-	readFn := func() (string, int, error) {
+	readFn := func(start int) (Output, error) {
 		callCount++
 		if callCount <= 2 {
-			return strings.Repeat("x", 1000), 1000, nil
+			return rangeFixture(strings.Repeat("x", 1000), 1000, start), nil
 		}
-		return "new content after truncation", 20, nil
+		return rangeFixture("new content after truncation", 20, start), nil
 	}
 
 	cfg := Config{
@@ -182,7 +159,7 @@ func TestForOutput_PositionRegression_Settle(t *testing.T) {
 		PollInterval:  10 * time.Millisecond,
 	}
 
-	got, pos, err := ForOutput(readFn, cfg)
+	got, pos, err := ForOutput(context.Background(), readFn, cfg)
 	if err != nil {
 		t.Fatalf("expected success after position regression, got error: %v", err)
 	}
@@ -196,12 +173,12 @@ func TestForOutput_PositionRegression_Settle(t *testing.T) {
 
 func TestForOutput_PositionRegression_Pattern(t *testing.T) {
 	callCount := 0
-	readFn := func() (string, int, error) {
+	readFn := func(start int) (Output, error) {
 		callCount++
 		if callCount <= 2 {
-			return strings.Repeat("x", 1000), 1000, nil
+			return rangeFixture(strings.Repeat("x", 1000), 1000, start), nil
 		}
-		return "prompt> ready", 13, nil
+		return rangeFixture("prompt> ready", 13, start), nil
 	}
 
 	cfg := Config{
@@ -211,7 +188,7 @@ func TestForOutput_PositionRegression_Pattern(t *testing.T) {
 		PollInterval:  10 * time.Millisecond,
 	}
 
-	got, pos, err := ForOutput(readFn, cfg)
+	got, pos, err := ForOutput(context.Background(), readFn, cfg)
 	if err != nil {
 		t.Fatalf("expected pattern match after position regression, got error: %v", err)
 	}
@@ -225,16 +202,16 @@ func TestForOutput_PositionRegression_Pattern(t *testing.T) {
 
 func TestForOutput_PatternMatchWithLargeStartPosition(t *testing.T) {
 	callCount := 0
-	readFn := func() (string, int, error) {
+	readFn := func(start int) (Output, error) {
 		callCount++
-		return "line1\nline2\nready\n", 18, nil
+		return rangeFixture("line1\nline2\nready\n", 18, start), nil
 	}
 	cfg := Config{
 		Pattern:       "ready",
 		TimeoutSec:    1,
 		StartPosition: 0,
 	}
-	got, _, err := ForOutput(readFn, cfg)
+	got, _, err := ForOutput(context.Background(), readFn, cfg)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -245,12 +222,12 @@ func TestForOutput_PatternMatchWithLargeStartPosition(t *testing.T) {
 
 func TestForOutput_SizeFunc_SkipsReadWhenUnchanged(t *testing.T) {
 	readCount := 0
-	readFn := func() (string, int, error) {
+	readFn := func(start int) (Output, error) {
 		readCount++
-		return "output ready", 12, nil
+		return rangeFixture("output ready", 12, start), nil
 	}
-	sizeFunc := func() (int, error) {
-		return 12, nil
+	sizeFunc := func() (int, bool, error) {
+		return 12, false, nil
 	}
 	cfg := Config{
 		Pattern:       "ready",
@@ -259,11 +236,44 @@ func TestForOutput_SizeFunc_SkipsReadWhenUnchanged(t *testing.T) {
 		PollInterval:  10 * time.Millisecond,
 		SizeFunc:      sizeFunc,
 	}
-	_, _, err := ForOutput(readFn, cfg)
+	_, _, err := ForOutput(context.Background(), readFn, cfg)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if readCount > 2 {
 		t.Errorf("expected readFn called <=2 times, got %d", readCount)
 	}
+}
+
+func TestForOutput_SettleWithSize(t *testing.T) {
+	reads := 0
+	output, _, err := ForOutput(context.Background(), func(start int) (Output, error) {
+		reads++
+		return rangeFixture("done", 4, start), nil
+	}, Config{
+		SettleMs: 20, TimeoutSec: 1, PollInterval: 5 * time.Millisecond,
+		SizeFunc: func() (int, bool, error) { return 4, false, nil },
+	})
+	if err != nil || output != "done" || reads != 1 {
+		t.Fatalf("output = %q, reads = %d, error = %v", output, reads, err)
+	}
+}
+
+func TestForOutput_PatternWithEscapeCodes(t *testing.T) {
+	output := ">>> \x1b[0m\x1b[?2004h"
+	for _, pattern := range []string{`>>> $`, `\[\?2004h$`} {
+		got, _, err := ForOutput(context.Background(), func(start int) (Output, error) {
+			return rangeFixture(output, len(output), start), nil
+		}, Config{Pattern: pattern, TimeoutSec: 1})
+		if err != nil || got != output {
+			t.Fatalf("pattern %q: output = %q, error = %v", pattern, got, err)
+		}
+	}
+}
+
+func rangeFixture(text string, position, start int) Output {
+	if position < start {
+		start = 0
+	}
+	return Output{Text: text[min(start, len(text)):], Position: position, Start: start}
 }

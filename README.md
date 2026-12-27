@@ -83,19 +83,20 @@ If it reports an error instead, the `shelli` binary is most likely not on your `
 
 Once connected, Claude can call these operations:
 
-| Tool | Description |
-|------|-------------|
-| `create` | Create a new session |
-| `exec` | Send input and wait for output (primary tool) |
-| `send` | Send input without waiting |
-| `read` | Read session output |
-| `search` | Search output buffer with regex |
-| `list` | List all sessions |
-| `info` | Get detailed session info |
-| `clear` | Clear output buffer |
-| `resize` | Change terminal dimensions |
-| `stop` | Stop session, keep output accessible |
-| `kill` | Stop and delete session |
+| Tool | What it does |
+|------|--------------|
+| `create` | Start a session |
+| `exec` | Type a line, press Enter, return the output |
+| `send` | Send keystrokes, return the resulting output or screen |
+| `read` | Return new output, all output, the first or last lines, or lines that match `search` |
+| `list` | List sessions, or show one in detail |
+| `manage` | `stop`, `kill`, `clear`, or `resize` a session |
+
+`exec` and `send` return when the prompt is back. Without a prompt they return after `settle_ms` of silence (2000 for `exec`, 500 for `send`) and say so, because the program may still run or wait for an answer. Raise `settle_ms` for slow, quiet commands, or set `wait_pattern` to wait for a regex. `read` waits only when you set one of them.
+
+A result holds all output that the agent has not seen yet, also from background jobs. Results are plain text without colors. Output over 50,000 bytes loses its middle: use `search`, `head`, `tail`, or a larger `max_output_bytes`. `search` returns up to 200 matches.
+
+Calls for one session run in order. Calls for different sessions run in parallel.
 
 ### Team setup
 
@@ -143,6 +144,42 @@ User: "Start Python and help me explore this CSV"
 Claude: [creates python3 session, imports pandas, loads file interactively]
 ```
 
+## Other agents and your own tools
+
+shelli is one static binary. Anything that speaks MCP or can run a command can use it.
+
+**MCP clients** (Codex, Cursor, Gemini CLI, opencode, and others) start the server with `shelli daemon --mcp`:
+
+```bash
+codex mcp add shelli -- shelli daemon --mcp
+```
+
+Most other clients take the JSON form:
+
+```json
+{ "mcpServers": { "shelli": { "command": "shelli", "args": ["daemon", "--mcp"] } } }
+```
+
+**Skills only**, for agents that run shell commands:
+
+```bash
+npx skills add schovi/shelli --skill shelli
+```
+
+**Scripts and custom agents** in any language can call the CLI with `--json`:
+
+```bash
+shelli create py --cmd python3 --json
+shelli read py --wait-prompt --json
+shelli exec py "print(6 * 7)" --wait-prompt --strip-ansi --json
+```
+
+**Shared sessions.** The daemon owns the sessions, not the agent. A session survives an agent restart, and several agents on one machine can use it. Give each reader its own `--cursor` so that nobody consumes another's output:
+
+```bash
+shelli read server --cursor reviewer
+```
+
 ## Commands
 
 ### create
@@ -161,6 +198,8 @@ Flags:
 - `--rows N` - Terminal rows (default: 24)
 - `--tui` - Enable TUI mode (auto-truncate buffer on frame boundaries)
 - `--json` - Output as JSON
+
+A session starts in your current directory with your current environment. `--cwd` and `--env` override them.
 
 Examples:
 ```bash
@@ -183,20 +222,26 @@ shelli exec <name> <input> [flags]
 
 Input is sent as literal text with a newline appended. Escape sequences like `\n` are NOT interpreted by shelli - they're passed to the shell as-is (the shell may interpret them, e.g., `echo -e`).
 
-For precise control over escape sequences or TUI apps, use `send` instead.
+Use `send` for precise control over escape sequences or TUI apps.
 
 Flags:
 - `--settle N` - Wait for N ms of silence (default: 500)
-- `--wait "pattern"` - Wait for regex pattern match (mutually exclusive with --settle)
+- `--wait "pattern"` - Match a regex against raw or ANSI-stripped output
+- `--wait-prompt` - Wait for a text prompt after 300 ms of silence
 - `--timeout N` - Max wait time in seconds (default: 10)
 - `--strip-ansi` - Remove terminal escape codes
 - `--json` - Output as JSON
+
+Choose one of `--wait`, `--settle`, or `--wait-prompt`.
+Use `--wait-prompt` for shells, REPLs, SSH sessions, and database CLIs.
+It looks for a learned prompt or a common prompt ending. This heuristic can miss prompts or match similar text.
+Prompt waits require an updated daemon.
 
 Examples:
 ```bash
 shelli exec pyrepl "print('hello')"                # wait for output to settle
 shelli exec pyrepl "print('hello')" --settle 1000  # longer settle
-shelli exec myshell "ls" --wait '\$'               # wait for shell prompt
+shelli exec myshell "ls" --wait-prompt             # wait for shell prompt
 shelli exec db "SELECT 1;" --strip-ansi --json     # clean JSON output
 shelli exec myshell "echo -e 'hello\nworld'"       # \n passed to shell's echo
 ```
@@ -223,19 +268,7 @@ shelli send myshell "\x04"              # send Ctrl+D (EOF)
 shelli send myshell "y"                 # send 'y' without newline
 ```
 
-**MCP: Special characters and `input_base64`**
-
-When using MCP tools, characters like `!` can cause bash history expansion issues. For inputs with special characters or binary data, use `input_base64`:
-
-```json
-// Avoids bash escaping issues with "!"
-{"name": "session", "input_base64": "SGVsbG8gWmVwaHlyIQ=="}
-```
-
-The `inputs` array is preferred for multi-step sequences (e.g., message + Enter):
-```json
-{"name": "session", "inputs": ["Hello", "\r"]}
-```
+In a `--tui` session, arrow, Home and End keys get the codes that the app asked for, as in a real terminal. The Enter that `exec` adds is a carriage return there.
 
 ### read
 
@@ -257,13 +290,17 @@ shelli read <name> [flags]
 - `--snapshot` - Force a full redraw via resize, wait for settle, read clean frame
 
 **Blocking modes** (returns new output):
-- `--wait "pattern"` - Wait for regex pattern match
+- `--wait "pattern"` - Match a regex against raw or ANSI-stripped output
+- `--wait-prompt` - Wait for a text prompt after 300 ms of silence. TUI sessions do not support this mode.
 - `--settle N` - Wait for N ms of silence
-- `--head N` / `--tail N` - Limit output lines (applied after wait/settle completes)
+- `--head N` / `--tail N` - Limit output lines after the wait completes
+
+Choose one blocking mode. Pattern and settle waits start at the later of the selected cursor and the last input.
+Prompt waits return output since the last input, even if a previous read returned it.
 
 Other flags:
 - `--timeout N` - Max wait time in seconds (default: 10)
-- `--settle N` - Override default settle time (300ms for snapshot, used with --wait/--settle modes)
+- `--settle N` - Override the snapshot settle time (default: 300 ms)
 - `--strip-ansi` - Remove terminal escape codes
 - `--cursor "name"` - Named cursor for per-consumer read tracking
 - `--json` - Output as JSON
@@ -272,7 +309,7 @@ Examples:
 ```bash
 shelli read myshell                    # new output, instant
 shelli read myshell --all              # all output, instant
-shelli read pyrepl --wait ">>>"        # wait for Python prompt
+shelli read pyrepl --wait-prompt       # wait for Python prompt
 shelli read myshell --settle 300       # wait for 300ms silence
 shelli read tui-app --snapshot --strip-ansi  # clean TUI frame
 ```
@@ -318,7 +355,9 @@ Get detailed information about a session.
 shelli info <name> [--json]
 ```
 
-Shows: name, state, pid, command, created_at, stopped_at (if stopped), uptime, buffer size, read position, terminal dimensions.
+Shows: name, state, pid, command, created_at, stopped_at and exit_code (if stopped), uptime, buffer size, read position, terminal dimensions. `output_error` appears when shelli could not save output. The exit code is 128 plus the signal number for a process ended by a signal.
+
+On macOS, the terminal closes when the session leader exits, even if a background process is still running.
 
 ### clear
 
@@ -354,7 +393,7 @@ Stop a running session but keep output accessible.
 shelli stop <name> [--json]
 ```
 
-The process is terminated (SIGTERM → SIGKILL) but:
+The process and its children are terminated (SIGTERM → SIGHUP → SIGKILL) but:
 - Output remains readable via `read` and `search`
 - Session stays in `list` with state `stopped`
 - Use `kill` to fully remove
@@ -509,7 +548,8 @@ shelli uses a daemon process to maintain PTY handles across CLI invocations:
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
-- First CLI command auto-starts the daemon if not running
+- First CLI command auto-starts the daemon if not running. It keeps running after that terminal closes
+- One daemon runs per user. After an upgrade, the old daemon keeps its sessions and serves new clients until you stop it
 - Daemon manages PTY handles and session state
 - Sessions are shared between MCP and CLI
 - Output stored in files (default) or memory, with read position tracking
@@ -522,8 +562,8 @@ shelli uses a daemon process to maintain PTY handles across CLI invocations:
 shelli create py --cmd "python3"
 
 # Execute commands
-shelli exec py "x = 42"
-shelli exec py "print(x * 2)" --strip-ansi
+shelli exec py "x = 42" --wait-prompt
+shelli exec py "print(x * 2)" --wait-prompt --strip-ansi
 # Output: 84
 
 # Stop session but keep output

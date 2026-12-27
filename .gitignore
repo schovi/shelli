@@ -9,7 +9,7 @@ coverage.html
 # IDE
 .idea/
 .vscode/
-*.swp
+*.sw[a-p]
 
 # OS
 .DS_Store

@@ -1,3 +1,8 @@
+---
+name: shelli-auto-detector
+description: "Decide when a task needs a persistent shelli session instead of one-shot shell commands. Use when the user mentions SSH to a server, a REPL, a database CLI, a debugger, an interactive installer, a long-running process to interact with, or work that depends on earlier shell state."
+---
+
 # shelli Auto-Detector
 
 This skill enables automatic detection of when shelli should be used instead of regular Bash commands. When you detect a pattern that requires persistent sessions, proactively use shelli without waiting for explicit instruction.
@@ -17,8 +22,8 @@ This skill enables automatic detection of when shelli should be used instead of 
 ```bash
 # User says: "SSH to server.example.com and check disk usage"
 shelli create ssh-server --cmd "ssh user@server.example.com"
-shelli read ssh-server --wait '\$\s*$' --timeout 30
-shelli exec ssh-server "df -h" --strip-ansi --wait '\$'
+shelli read ssh-server --wait-prompt --timeout 30
+shelli exec ssh-server "df -h" --strip-ansi --wait-prompt
 ```
 
 ### REPLs / Interactive Interpreters
@@ -42,8 +47,8 @@ shelli exec ssh-server "df -h" --strip-ansi --wait '\$'
 ```bash
 # User says: "Start Python and help me analyze this data"
 shelli create python-session --cmd "python3"
-shelli read python-session --wait '>>>'
-shelli exec python-session "import pandas as pd" --wait '>>>'
+shelli read python-session --wait-prompt
+shelli exec python-session "import pandas as pd" --wait-prompt
 ```
 
 ### Database CLIs
@@ -66,8 +71,8 @@ shelli exec python-session "import pandas as pd" --wait '>>>'
 ```bash
 # User says: "Connect to the users database and show me the schema"
 shelli create db-users --cmd "psql -d users"
-shelli read db-users --wait '=>\s*$' --timeout 10
-shelli exec db-users "\\dt" --wait '=>' --strip-ansi
+shelli read db-users --wait-prompt --timeout 10
+shelli exec db-users "\\dt" --wait-prompt --strip-ansi
 ```
 
 ### Stateful Workflows
@@ -89,8 +94,8 @@ shelli exec db-users "\\dt" --wait '=>' --strip-ansi
 ```bash
 # User says: "Set up the build environment and then compile"
 shelli create build-env --cmd "bash"
-shelli exec build-env "export PATH=$PATH:/opt/tools/bin" --wait '\$'
-shelli exec build-env "source setup.sh" --wait '\$'
+shelli exec build-env "export PATH=$PATH:/opt/tools/bin" --wait-prompt
+shelli exec build-env "source setup.sh" --wait-prompt
 shelli exec build-env "make build" --settle 5000
 ```
 
@@ -232,8 +237,9 @@ Or for ambiguous cases:
 
 ### During Use
 
-- Use `--wait` patterns when prompt is predictable
-- Use `--settle` when output timing is uncertain
+- Use `--wait-prompt` for shells, REPLs, SSH sessions, and database CLIs. The prompt heuristic can miss unusual prompts.
+- Use `--wait` for a specific response or a prompt the heuristic misses.
+- Use `--settle` when a quiet period is enough.
 - Increase timeout for slow operations
 - Send Ctrl+C (`\x03`) if something gets stuck
 
@@ -274,28 +280,18 @@ shelli kill session
 shelli create session --cmd "original-command"
 ```
 
-## Integration with MCP
+## MCP tools
 
-**Check for MCP shelli tools first** (e.g., `shelli/create`, `shelli/exec`). If available, prefer them:
+If the shelli MCP tools are available, use them and not Bash:
 
-| MCP Tool | Equivalent Bash |
-|----------|-----------------|
-| `shelli/create {"name": "py", "command": "python3"}` | `shelli create py --cmd "python3"` |
-| `shelli/exec {"name": "py", "input": "x = 1", "wait_pattern": ">>>"}` | `shelli exec py "x = 1" --wait '>>>'` |
-| `shelli/send {"name": "py", "input": "\\x03"}` | `shelli send py "\\x03"` |
-| `shelli/send {"name": "py", "inputs": ["msg", "\\r"]}` | `shelli send py "msg" "\\r"` |
-| `shelli/read {"name": "py", "all": true, "strip_ansi": true}` | `shelli read py --all --strip-ansi` |
-| `shelli/list {}` | `shelli list` |
-| `shelli/kill {"name": "py"}` | `shelli kill py` |
-
-MCP advantages:
-- Structured JSON responses (easier to parse)
-- Better error handling
-- Direct tool integration
-
-Bash fallback:
-- Works without MCP configuration
-- More flexible for complex shell scripting
+| MCP tool | Bash |
+|----------|------|
+| `create {"name": "py", "command": "python3"}` | `shelli create py --cmd "python3"` |
+| `exec {"name": "py", "input": "x = 1"}` | `shelli exec py "x = 1" --wait-prompt --strip-ansi` |
+| `send {"name": "py", "inputs": ["\\x03"]}` | `shelli send py "\x03"` |
+| `read {"name": "py", "all": true}` | `shelli read py --all --strip-ansi` |
+| `list {}` | `shelli list` |
+| `manage {"name": "py", "action": "kill"}` | `shelli kill py` |
 
 ## Examples of Automatic Detection
 

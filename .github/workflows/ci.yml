@@ -53,16 +53,14 @@ jobs:
   build:
     needs: changes
     if: needs.changes.outputs.go == 'true'
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: stable
       - run: go build -v .
+      - run: GOOS=darwin GOARCH=arm64 go build -v .
 
   security:
     needs: changes
