@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -406,6 +407,10 @@ func (c *Client) ReadWithCursor(name, mode, cursor string, headLines, tailLines 
 }
 
 func (c *Client) send(req Request) (*Response, error) {
+	return c.sendContext(context.Background(), req)
+}
+
+func (c *Client) sendContext(ctx context.Context, req Request) (*Response, error) {
 	sockPath, err := c.socketPath()
 	if err != nil {
 		return nil, err
@@ -420,11 +425,14 @@ func (c *Client) send(req Request) (*Response, error) {
 	if req.Action == "ping" {
 		timeout = 250 * time.Millisecond
 	}
-	conn, err := net.DialTimeout("unix", sockPath, timeout)
+	dialer := net.Dialer{Timeout: timeout}
+	conn, err := dialer.DialContext(ctx, "unix", sockPath)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 
 	conn.SetDeadline(time.Now().Add(timeout))
 

@@ -374,6 +374,8 @@ shelli info <name> [--json]
 
 Shows: name, state, pid, command, created_at, stopped_at and exit_code (if stopped), uptime, buffer size, read position, terminal dimensions. `output_error` appears when shelli could not save output. The exit code is 128 plus the signal number for a process ended by a signal.
 
+On macOS, the terminal closes when the session leader exits, even if a background process is still running.
+
 ### clear
 
 Clear the output buffer of a session.

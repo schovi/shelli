@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -19,12 +20,12 @@ type outputPosition struct {
 }
 
 func (c *Client) Size(name string) (int, error) {
-	position, err := c.size(name, "", "")
+	position, err := c.size(context.Background(), name, "", "")
 	return position.size, err
 }
 
-func (c *Client) size(name, mode, cursor string) (outputPosition, error) {
-	data, err := c.waitRequest(Request{Action: "size", Name: name, Mode: mode, Cursor: cursor})
+func (c *Client) size(ctx context.Context, name, mode, cursor string) (outputPosition, error) {
+	data, err := c.waitRequest(ctx, Request{Action: "size", Name: name, Mode: mode, Cursor: cursor})
 	if err != nil {
 		return outputPosition{}, err
 	}
@@ -63,8 +64,8 @@ type ExecResult struct {
 	Position int
 }
 
-func (c *Client) Exec(name string, opts ExecOptions) (*ExecResult, error) {
-	position, err := c.size(name, "", "")
+func (c *Client) Exec(ctx context.Context, name string, opts ExecOptions) (*ExecResult, error) {
+	position, err := c.size(ctx, name, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -72,6 +73,9 @@ func (c *Client) Exec(name string, opts ExecOptions) (*ExecResult, error) {
 		return nil, err
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	response, err := c.sendInput(name, opts.Input, true)
 	if err != nil {
 		return nil, err
@@ -92,7 +96,7 @@ func (c *Client) Exec(name string, opts ExecOptions) (*ExecResult, error) {
 		timeoutSec = 10
 	}
 
-	output, end, exitCode, err := c.waitForOutput(name, start, WaitOptions{
+	output, end, exitCode, err := c.waitForOutput(ctx, name, start, WaitOptions{
 		WaitPattern: opts.WaitPattern, SettleMs: settleMs, WaitPrompt: opts.WaitPrompt, TimeoutSec: timeoutSec,
 	})
 	if exitCode != nil && errors.Is(err, wait.ErrSessionExited) {
@@ -101,8 +105,8 @@ func (c *Client) Exec(name string, opts ExecOptions) (*ExecResult, error) {
 	return &ExecResult{Input: opts.Input, Output: output, Position: end}, err
 }
 
-func (c *Client) WaitRead(name, cursor string, opts WaitOptions) (string, int, error) {
-	position, err := c.size(name, readModeFrom, cursor)
+func (c *Client) WaitRead(ctx context.Context, name, cursor string, opts WaitOptions) (string, int, error) {
+	position, err := c.size(ctx, name, readModeFrom, cursor)
 	if err != nil {
 		return "", 0, err
 	}
@@ -116,8 +120,11 @@ func (c *Client) WaitRead(name, cursor string, opts WaitOptions) (string, int, e
 	case position.supportsRange:
 		start = max(position.read, position.lastInput)
 	}
-	output, end, _, err := c.waitForOutput(name, start, opts)
+	output, end, _, err := c.waitForOutput(ctx, name, start, opts)
 	if err != nil {
+		return output, end, err
+	}
+	if err := ctx.Err(); err != nil {
 		return output, end, err
 	}
 	if position.supportsRange {
@@ -147,25 +154,25 @@ func (position outputPosition) checkPromptWait(enabled bool) error {
 	return nil
 }
 
-func (c *Client) waitForOutput(name string, start int, opts WaitOptions) (string, int, *int, error) {
+func (c *Client) waitForOutput(ctx context.Context, name string, start int, opts WaitOptions) (string, int, *int, error) {
 	var exitCode *int
-	text, end, err := wait.ForOutput(func(from int) (wait.Output, error) {
-		output, code, err := c.readFrom(name, from, opts.WaitPrompt)
+	text, end, err := wait.ForOutput(ctx, func(from int) (wait.Output, error) {
+		output, code, err := c.readFrom(ctx, name, from, opts.WaitPrompt)
 		exitCode = code
 		return output, err
 	}, wait.Config{
 		Pattern: opts.WaitPattern, SettleMs: opts.SettleMs, WaitPrompt: opts.WaitPrompt,
 		TimeoutSec: opts.TimeoutSec, StartPosition: start,
 		SizeFunc: func() (int, bool, error) {
-			position, err := c.size(name, "", "")
+			position, err := c.size(ctx, name, "", "")
 			return position.size, position.stopped, err
 		},
 	})
 	return text, end, exitCode, err
 }
 
-func (c *Client) readFrom(name string, from int, prompt bool) (wait.Output, *int, error) {
-	data, err := c.waitRequest(Request{Action: "read", Name: name, Mode: readModeFrom, StartPosition: int64(from), WaitPrompt: prompt})
+func (c *Client) readFrom(ctx context.Context, name string, from int, prompt bool) (wait.Output, *int, error) {
+	data, err := c.waitRequest(ctx, Request{Action: "read", Name: name, Mode: readModeFrom, StartPosition: int64(from), WaitPrompt: prompt})
 	if err != nil {
 		return wait.Output{}, nil, err
 	}
@@ -211,8 +218,11 @@ func (c *Client) readFrom(name string, from int, prompt bool) (wait.Output, *int
 	}, exitCode, nil
 }
 
-func (c *Client) waitRequest(request Request) (map[string]any, error) {
-	response, err := c.send(request)
+func (c *Client) waitRequest(ctx context.Context, request Request) (map[string]any, error) {
+	response, err := c.sendContext(ctx, request)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -3,11 +3,16 @@ package mcp
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/schovi/shelli/internal/daemon"
 )
 
 func TestStdioProtocol(t *testing.T) {
@@ -75,18 +80,18 @@ func TestStdioToolOrdering(t *testing.T) {
 	started := make(chan struct{})
 	order := make(chan string, 2)
 	tools := &ToolRegistry{}
-	tools.register("read", "", nil, func(_ json.RawMessage) (*CallToolResult, error) {
+	tools.register("read", "", nil, func(_ context.Context, _ json.RawMessage) (*CallToolResult, error) {
 		close(started)
 		<-release
 		order <- "read"
 		return &CallToolResult{}, nil
 	})
-	tools.register("send", "", nil, func(_ json.RawMessage) (*CallToolResult, error) {
+	tools.register("send", "", nil, func(_ context.Context, _ json.RawMessage) (*CallToolResult, error) {
 		order <- "send"
 		return &CallToolResult{}, nil
 	})
 	for _, name := range []string{"info", "list"} {
-		tools.register(name, "", nil, func(_ json.RawMessage) (*CallToolResult, error) {
+		tools.register(name, "", nil, func(_ context.Context, _ json.RawMessage) (*CallToolResult, error) {
 			return &CallToolResult{}, nil
 		})
 	}
@@ -142,17 +147,16 @@ func TestStdioToolOrdering(t *testing.T) {
 
 func TestStdioCancellation(t *testing.T) {
 	input, writer := io.Pipe()
-	release := make(chan struct{})
 	started := make(chan struct{})
 	ran := make(chan string, 3)
 	tools := &ToolRegistry{}
-	tools.register("read", "", nil, func(_ json.RawMessage) (*CallToolResult, error) {
+	tools.register("read", "", nil, func(ctx context.Context, _ json.RawMessage) (*CallToolResult, error) {
 		close(started)
-		<-release
+		<-ctx.Done()
 		return &CallToolResult{}, nil
 	})
 	for _, name := range []string{"exec", "send"} {
-		tools.register(name, "", nil, func(_ json.RawMessage) (*CallToolResult, error) {
+		tools.register(name, "", nil, func(_ context.Context, _ json.RawMessage) (*CallToolResult, error) {
 			ran <- name
 			return &CallToolResult{}, nil
 		})
@@ -181,13 +185,131 @@ func TestStdioCancellation(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("the cancelled read still blocks its session")
 	}
-	close(release)
 	_ = writer.Close()
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
 	if len(ran) != 1 || <-ran != "send" || len(output) != 0 {
 		t.Fatal("cancelled calls must neither run later nor reply")
+	}
+}
+
+func TestCancelledReadPreservesFutureOutput(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "shelli-mcp-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	background, err := daemon.NewServer(daemon.WithSocketDir(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	listening := make(chan error, 1)
+	go func() { listening <- background.Start() }()
+	defer func() {
+		background.Shutdown()
+		if err := <-listening; err != nil {
+			t.Error(err)
+		}
+	}()
+	client := daemon.NewClientWithSocketPath(dir + "/shelli.sock")
+	for deadline := time.Now().Add(time.Second); !client.Ping(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("daemon did not start")
+		}
+	}
+	if _, err := client.Create("one", daemon.CreateOptions{Command: "cat"}); err != nil {
+		t.Fatal(err)
+	}
+
+	tools := &ToolRegistry{client: client}
+	started := make(chan struct{})
+	readDone := make(chan struct{})
+	tools.register("wait", "", nil, func(ctx context.Context, args json.RawMessage) (*CallToolResult, error) {
+		close(started)
+		defer close(readDone)
+		return tools.callRead(ctx, args)
+	})
+	tools.register("send", "", nil, func(ctx context.Context, args json.RawMessage) (*CallToolResult, error) {
+		result, err := tools.callSend(ctx, args)
+		select {
+		case <-readDone:
+		case <-time.After(time.Second):
+			return nil, fmt.Errorf("cancelled read did not return")
+		}
+		return result, err
+	})
+	tools.register("read", "", nil, tools.callRead)
+	input, writer := io.Pipe()
+	defer writer.Close()
+	output := make(responseLines, 10)
+	server := &Server{reader: bufio.NewReader(input), writer: output, tools: tools}
+	done := make(chan error, 1)
+	go func() { done <- server.Run() }()
+
+	_, _ = io.WriteString(writer, `{"jsonrpc":"2.0","id":"wait","method":"tools/call","params":{"name":"wait","arguments":{"name":"one","wait_pattern":"TOKEN","timeout_sec":2}}}`+"\n")
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("pattern read did not start")
+	}
+	_, _ = io.WriteString(writer, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"wait"}}
+{"jsonrpc":"2.0","id":"send","method":"tools/call","params":{"name":"send","arguments":{"name":"one","input":"TOKEN\n"}}}
+`)
+	select {
+	case line := <-output:
+		if !strings.Contains(line, `"id":"send"`) || strings.Contains(line, `"isError":true`) {
+			t.Fatalf("unexpected send response: %s", line)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("send after cancellation did not return")
+	}
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(10 * time.Millisecond) {
+		text, _, err := client.Read("one", daemon.ReadModeAll, 0, 0)
+		if err != nil || time.Now().After(deadline) {
+			t.Fatalf("waiting for TOKEN: %q, %v", text, err)
+		}
+		if strings.Contains(text, "TOKEN") {
+			break
+		}
+	}
+	_, _ = io.WriteString(writer, `{"jsonrpc":"2.0","id":"plain","method":"tools/call","params":{"name":"read","arguments":{"name":"one"}}}`+"\n")
+	_ = writer.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(output) != 1 {
+		t.Fatalf("expected one plain read response, got %d", len(output))
+	}
+	if line := <-output; !strings.Contains(line, `"id":"plain"`) || !strings.Contains(line, "TOKEN") {
+		t.Fatalf("plain read lost TOKEN: %s", line)
+	}
+}
+
+func TestStdioCancelsCallsAtDrainLimit(t *testing.T) {
+	tools := &ToolRegistry{}
+	cancelled := make(chan error, 1)
+	tools.register("read", "", nil, func(ctx context.Context, _ json.RawMessage) (*CallToolResult, error) {
+		<-ctx.Done()
+		cancelled <- ctx.Err()
+		return &CallToolResult{}, nil
+	})
+	input := strings.NewReader(`{"jsonrpc":"2.0","id":"read","method":"tools/call","params":{"name":"read","arguments":{"name":"one"}}}`)
+	output := make(responseLines, 1)
+	server := &Server{reader: bufio.NewReader(input), writer: output, tools: tools}
+	if err := server.Run(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-cancelled:
+		if err != context.Canceled {
+			t.Fatalf("read returned %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stdin drain limit did not cancel the running read")
+	}
+	if len(output) != 0 {
+		t.Fatal("cancelled read replied")
 	}
 }
 

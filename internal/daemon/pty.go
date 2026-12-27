@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +13,17 @@ import (
 
 // A busy program may drain a large paste slowly, but the client gives up at ClientDeadline.
 var ptyWriteTimeout = 20 * time.Second
+
+type terminalReplies chan []byte
+
+func (replies terminalReplies) Write(data []byte) (int, error) {
+	select {
+	case replies <- bytes.Clone(data):
+	default:
+		// A child that does not read replies must not stall output capture.
+	}
+	return len(data), nil
+}
 
 type ptyHandle struct {
 	file    *os.File

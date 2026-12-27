@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -192,13 +193,13 @@ func TestSendArgsJSONUnmarshal(t *testing.T) {
 
 func TestWaitPromptRejectsOtherWaitModes(t *testing.T) {
 	registry := NewToolRegistry()
-	for name, call := range map[string]func(json.RawMessage) (*CallToolResult, error){
+	for name, call := range map[string]func(context.Context, json.RawMessage) (*CallToolResult, error){
 		"exec": registry.callExec,
 		"read": registry.callRead,
 	} {
 		for _, option := range []string{`"wait_pattern":"ready"`, `"settle_ms":0`} {
 			args := json.RawMessage(`{"name":"test","input":"echo ready","wait_prompt":true,` + option + `}`)
-			_, err := call(args)
+			_, err := call(context.Background(), args)
 			if err == nil || !strings.Contains(err.Error(), "wait_prompt cannot be combined") {
 				t.Errorf("%s with %s: %v", name, option, err)
 			}
@@ -208,13 +209,13 @@ func TestWaitPromptRejectsOtherWaitModes(t *testing.T) {
 
 func TestOutputLimitValidation(t *testing.T) {
 	registry := NewToolRegistry()
-	for name, call := range map[string]func(json.RawMessage) (*CallToolResult, error){
+	for name, call := range map[string]func(context.Context, json.RawMessage) (*CallToolResult, error){
 		"exec": registry.callExec,
 		"read": registry.callRead,
 	} {
 		for _, invalid := range []string{"0", "-1", "1.5", "null"} {
 			args := json.RawMessage(`{"input":"x","wait_prompt":true,"settle_ms":0,"max_output_bytes":` + invalid + `}`)
-			_, err := call(args)
+			_, err := call(context.Background(), args)
 			if err == nil || !strings.Contains(err.Error(), "max_output_bytes") {
 				t.Errorf("%s accepted %s: %v", name, invalid, err)
 			}

@@ -3,6 +3,7 @@ package mcp
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -99,22 +100,14 @@ type ContentBlock struct {
 }
 
 type pendingCall struct {
-	done      chan struct{}
-	release   sync.Once
-	running   bool
-	cancelled bool
-}
-
-// finish lets the next call for the same session start.
-func (c *pendingCall) finish() {
-	c.release.Do(func() { close(c.done) })
+	done   chan struct{}
+	cancel context.CancelFunc
 }
 
 type toolCalls struct {
 	pending       map[string]*pendingCall
 	lastBySession map[string]*pendingCall
 	running       sync.WaitGroup
-	stopped       chan struct{}
 }
 
 func (calls *toolCalls) remove(key, session string, call *pendingCall) {
@@ -135,17 +128,17 @@ func requestKey(id json.RawMessage) string {
 }
 
 func (s *Server) Run() error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	calls := toolCalls{
 		pending:       make(map[string]*pendingCall),
 		lastBySession: make(map[string]*pendingCall),
-		stopped:       make(chan struct{}),
 	}
-	defer close(calls.stopped)
 
 	for {
 		line, err := s.reader.ReadBytes('\n')
 		if len(line) > 0 {
-			s.handleLine(line, &calls)
+			s.handleLine(ctx, line, &calls)
 		}
 		if err == io.EOF {
 			break
@@ -169,7 +162,7 @@ func (s *Server) Run() error {
 	return nil
 }
 
-func (s *Server) handleLine(line []byte, calls *toolCalls) {
+func (s *Server) handleLine(ctx context.Context, line []byte, calls *toolCalls) {
 	var req Request
 	if err := json.Unmarshal(line, &req); err != nil {
 		if len(req.ID) == 0 && bytes.HasPrefix(bytes.TrimSpace(line), []byte("{")) && json.Valid(line) {
@@ -186,11 +179,7 @@ func (s *Server) handleLine(line []byte, calls *toolCalls) {
 			if json.Unmarshal(req.Params, &params) == nil {
 				s.mu.Lock()
 				if call := calls.pending[requestKey(params.RequestID)]; call != nil {
-					call.cancelled = true
-					if call.running {
-						// An abandoned wait must not hold back input such as Ctrl+C.
-						call.finish()
-					}
+					call.cancel()
 				}
 				s.mu.Unlock()
 			}
@@ -204,7 +193,7 @@ func (s *Server) handleLine(line []byte, calls *toolCalls) {
 	case "tools/list":
 		s.handleToolsList(&req)
 	case "tools/call":
-		s.scheduleToolCall(&req, calls)
+		s.scheduleToolCall(ctx, &req, calls)
 	case "ping":
 		s.sendResult(req.ID, map[string]string{})
 	default:
@@ -212,7 +201,7 @@ func (s *Server) handleLine(line []byte, calls *toolCalls) {
 	}
 }
 
-func (s *Server) scheduleToolCall(req *Request, calls *toolCalls) {
+func (s *Server) scheduleToolCall(ctx context.Context, req *Request, calls *toolCalls) {
 	var params CallToolParams
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		s.sendError(req.ID, -32602, "Invalid params", err.Error())
@@ -239,7 +228,8 @@ func (s *Server) scheduleToolCall(req *Request, calls *toolCalls) {
 		return
 	}
 
-	call := &pendingCall{done: make(chan struct{})}
+	callContext, cancel := context.WithCancel(ctx)
+	call := &pendingCall{done: make(chan struct{}), cancel: cancel}
 	calls.pending[key] = call
 	previous := calls.lastBySession[session.Name]
 	if session.Name != "" {
@@ -250,30 +240,21 @@ func (s *Server) scheduleToolCall(req *Request, calls *toolCalls) {
 
 	go func() {
 		defer calls.running.Done()
-		defer call.finish()
+		defer close(call.done)
+		defer cancel()
 		if previous != nil {
 			select {
 			case <-previous.done:
-			case <-calls.stopped:
+			case <-ctx.Done():
 				return
 			}
 		}
-		select {
-		case <-calls.stopped:
-			return
-		default:
-		}
 
-		s.mu.Lock()
-		call.running = !call.cancelled
-		if call.cancelled {
-			calls.remove(key, session.Name, call)
-			s.mu.Unlock()
-			return
+		var result *CallToolResult
+		err := callContext.Err()
+		if err == nil {
+			result, err = s.tools.call(callContext, handler, params.Arguments)
 		}
-		s.mu.Unlock()
-
-		result, err := s.tools.call(handler, params.Arguments)
 		if err != nil {
 			result = &CallToolResult{
 				Content: []ContentBlock{{Type: "text", Text: err.Error()}},
@@ -284,12 +265,7 @@ func (s *Server) scheduleToolCall(req *Request, calls *toolCalls) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		calls.remove(key, session.Name, call)
-		select {
-		case <-calls.stopped:
-			return
-		default:
-		}
-		if !call.cancelled {
+		if callContext.Err() == nil {
 			s.writeResponse(Response{JSONRPC: "2.0", ID: req.ID, Result: result})
 		}
 	}()

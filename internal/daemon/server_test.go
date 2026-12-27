@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"os"
@@ -473,7 +474,7 @@ func TestWaitRangeUsesBytePositions(t *testing.T) {
 	if err != nil || !strings.HasPrefix(data["output"].(string), "echo fresh") || data["start_position"] != float64(start) {
 		t.Fatalf("ranged read after invalid UTF-8: response %+v, error %v", response, err)
 	}
-	ranged, _, err := client.readFrom("binary", start, false)
+	ranged, _, err := client.readFrom(context.Background(), "binary", start, false)
 	if err != nil || !strings.Contains(ranged.Text, "\xff") {
 		t.Fatalf("ranged read lost a byte: %q, %v", ranged.Text, err)
 	}
@@ -513,12 +514,12 @@ func TestWaitReadsOutputSinceInput(t *testing.T) {
 		if cursor == "behind" {
 			options = WaitOptions{SettleMs: 20, TimeoutSec: 1}
 		}
-		output, _, err := client.WaitRead("after-input", cursor, options)
+		output, _, err := client.WaitRead(context.Background(), "after-input", cursor, options)
 		if err != nil || !strings.HasPrefix(output, "echo ready") {
 			t.Fatalf("cursor %q: output = %q, error = %v", cursor, output, err)
 		}
 	}
-	output, _, err := client.WaitRead("after-input", "ahead", WaitOptions{WaitPattern: "ready", TimeoutSec: 1})
+	output, _, err := client.WaitRead(context.Background(), "after-input", "ahead", WaitOptions{WaitPattern: "ready", TimeoutSec: 1})
 	if output != "" || err == nil || !strings.Contains(err.Error(), "timeout") {
 		t.Fatalf("advanced cursor: output = %q, error = %v", output, err)
 	}
@@ -534,11 +535,11 @@ func TestExecWaitForTUIScreen(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForOutput(t, client, "tui", "HEADER")
-	result, err := client.Exec("tui", ExecOptions{Input: "payload", WaitPattern: "(?s)^HEADER.*payload", TimeoutSec: 1})
+	result, err := client.Exec(context.Background(), "tui", ExecOptions{Input: "payload", WaitPattern: "(?s)^HEADER.*payload", TimeoutSec: 1})
 	if err != nil || !strings.HasPrefix(result.Output, "HEADER") {
 		t.Fatalf("TUI wait: result = %+v, error = %v", result, err)
 	}
-	if _, err := client.Exec("tui", ExecOptions{Input: "unexpected", WaitPrompt: true}); err == nil || !strings.Contains(err.Error(), "not supported") {
+	if _, err := client.Exec(context.Background(), "tui", ExecOptions{Input: "unexpected", WaitPrompt: true}); err == nil || !strings.Contains(err.Error(), "not supported") {
 		t.Fatalf("TUI prompt wait: %v", err)
 	}
 	output, _, err := client.Read("tui", ReadModeAll, 0, 0)
@@ -565,7 +566,7 @@ func TestExecWaitReturnsWhenSessionExits(t *testing.T) {
 			}
 			waitForOutput(t, client, test.name, "ready$ ")
 			start := time.Now()
-			result, err := client.Exec(test.name, ExecOptions{
+			result, err := client.Exec(context.Background(), test.name, ExecOptions{
 				Input: "echo last; exit 7", WaitPattern: test.pattern, WaitPrompt: test.prompt, TimeoutSec: 3,
 			})
 			if test.wantError {
@@ -589,14 +590,14 @@ func TestWaitPromptLearnsCustomPrompt(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForOutput(t, client, "custom", "custom-prompt")
-	result, err := client.Exec("custom", ExecOptions{Input: "echo ready", WaitPrompt: true, TimeoutSec: 2})
+	result, err := client.Exec(context.Background(), "custom", ExecOptions{Input: "echo ready", WaitPrompt: true, TimeoutSec: 2})
 	if err != nil || !strings.HasSuffix(result.Output, "custom-prompt") {
 		t.Fatalf("prompt exec: result = %+v, error = %v", result, err)
 	}
 	if _, _, err := client.Read("custom", ReadModeNew, 0, 0); err != nil {
 		t.Fatal(err)
 	}
-	output, _, err := client.WaitRead("custom", "", WaitOptions{WaitPrompt: true, TimeoutSec: 1})
+	output, _, err := client.WaitRead(context.Background(), "custom", "", WaitOptions{WaitPrompt: true, TimeoutSec: 1})
 	if err != nil || output != result.Output {
 		t.Fatalf("prompt recheck: output = %q, error = %v", output, err)
 	}
@@ -638,7 +639,7 @@ func TestWaitWithOldDaemonSlicesLocally(t *testing.T) {
 		}
 	}()
 	client := NewClientWithSocketPath(listener.Addr().String())
-	result, err := client.Exec("legacy", ExecOptions{Input: "go", WaitPattern: "fresh", TimeoutSec: 1})
+	result, err := client.Exec(context.Background(), "legacy", ExecOptions{Input: "go", WaitPattern: "fresh", TimeoutSec: 1})
 	if err != nil || result.Output != "fresh" || result.Position != len("beforeafterfresh") {
 		t.Fatalf("legacy wait: result = %+v, error = %v", result, err)
 	}
@@ -679,6 +680,43 @@ func TestLooksLikePrompt(t *testing.T) {
 	} {
 		if got := looksLikePrompt(test.line, test.learned); got != test.want {
 			t.Errorf("looksLikePrompt(%q, %q) = %t, want %t", test.line, test.learned, got, test.want)
+		}
+	}
+}
+
+func TestWaitPromptIgnoresInvisibleOutput(t *testing.T) {
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	command := "stty -echo; printf 'ready$ '; read -r line; printf '\\033[0m'; sleep 0.6; printf 'ready$ '; exec cat"
+	if _, err := client.Create("prompt", CreateOptions{Command: command}); err != nil {
+		t.Fatal(err)
+	}
+	waitForOutput(t, client, "prompt", "ready$ ")
+	result, err := client.Exec(context.Background(), "prompt", ExecOptions{Input: "go", WaitPrompt: true, TimeoutSec: 2})
+	if err != nil || !strings.HasSuffix(result.Output, "ready$ ") {
+		t.Fatalf("prompt exec: result = %+v, error = %v", result, err)
+	}
+}
+
+func TestWaitSettleUsesTimeSinceOutput(t *testing.T) {
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	for _, tui := range []bool{false, true} {
+		name := "text"
+		if tui {
+			name = "tui"
+		}
+		if _, err := client.Create(name, CreateOptions{Command: "echo READY; exec cat", TUIMode: tui}); err != nil {
+			t.Fatal(err)
+		}
+		waitForOutput(t, client, name, "READY")
+	}
+	time.Sleep(1300 * time.Millisecond)
+	for _, name := range []string{"text", "tui"} {
+		started := time.Now()
+		output, _, err := client.WaitRead(context.Background(), name, "", WaitOptions{SettleMs: 1100, TimeoutSec: 2})
+		if err != nil || !strings.Contains(output, "READY") || time.Since(started) > 500*time.Millisecond {
+			t.Errorf("%s settled after %v: output = %q, error = %v", name, time.Since(started), output, err)
 		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -252,7 +253,7 @@ func TestTextTerminalQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForOutput(t, client, "query", "1b 5b 3f")
-	position, err := client.size("query", "", "")
+	position, err := client.size(context.Background(), "query", "", "")
 	if err != nil || position.lastInput != 0 {
 		t.Fatalf("query changed input position: %+v, %v", position, err)
 	}
@@ -272,10 +273,10 @@ func TestKillThenCreate(t *testing.T) {
 		if _, err := client.Create("replace", CreateOptions{Command: "sh"}); err != nil {
 			t.Fatal(err)
 		}
-		if err := client.Send("replace", "echo replacement", true); err != nil {
+		if err := client.Send("replace", "echo repla\"\"cement", true); err != nil {
 			t.Fatal(err)
 		}
-		waitForOutput(t, client, "replace", "\r\nreplacement")
+		waitForOutput(t, client, "replace", "replacement")
 		meta, err := storage.LoadMeta("replace")
 		if err != nil || meta.State != StateRunning {
 			t.Fatalf("replacement %d: %+v, %v", index, meta, err)
@@ -513,5 +514,125 @@ func TestUnchangedReadPositionSkipsMetadataWrite(t *testing.T) {
 	current, err := os.Stat(store.metaPath("read"))
 	if err != nil || !os.SameFile(prior, current) {
 		t.Fatalf("unchanged read rewrote metadata: %v", err)
+	}
+}
+
+func TestTUIQueriesDuringLargeSend(t *testing.T) {
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	command := `stty raw -echo; echo READY; sleep 0.2; awk 'BEGIN { for (i=0; i<20000; i++) printf "\033[6n" }'; printf '\r\nFINISHED\r\n'; exec cat >/dev/null`
+	if _, err := client.Create("queries", CreateOptions{Command: command, TUIMode: true}); err != nil {
+		t.Fatal(err)
+	}
+	waitForOutput(t, client, "queries", "READY")
+	sent := make(chan error, 1)
+	go func() { sent <- client.Send("queries", strings.Repeat("x", 64*1024), false) }()
+	select {
+	case err := <-sent:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(900 * time.Millisecond):
+		t.Fatal("terminal replies stalled the send")
+	}
+	waitForOutput(t, client, "queries", "FINISHED")
+}
+
+func TestLeaderExitDrainsDescendantOutput(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux keeps the PTY open for descendants after the leader exits; macOS revokes it")
+	}
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	command := "trap '' HUP; (sleep 0.6; echo FINAL) & exit 7"
+	if _, err := client.Create("descendant", CreateOptions{Command: command}); err != nil {
+		t.Fatal(err)
+	}
+	output, _, err := client.WaitRead(context.Background(), "descendant", "", WaitOptions{WaitPattern: "FINAL", TimeoutSec: 2})
+	if err != nil || !strings.Contains(output, "FINAL") {
+		t.Fatalf("descendant output = %q, error = %v", output, err)
+	}
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+		info, err := client.Info("descendant")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.State == string(StateStopped) {
+			if info.ExitCode == nil || *info.ExitCode != 7 {
+				t.Fatalf("exit info: %+v", info)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("session did not stop after the descendant closed the PTY")
+}
+
+func TestLeaderExitPreservesFinalBurst(t *testing.T) {
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	// Disable terminal newline translation so the comparison checks the child's exact bytes.
+	command := `stty -opost || exit; awk 'BEGIN { for (i=0; i<20000; i++) print "FINAL" }'; exit 7`
+	if _, err := client.Create("burst", CreateOptions{Command: command}); err != nil {
+		t.Fatal(err)
+	}
+	output, _, err := client.WaitRead(context.Background(), "burst", "", WaitOptions{SettleMs: 2000, TimeoutSec: 2})
+	if err != nil || output != strings.Repeat("FINAL\n", 20000) {
+		t.Fatalf("final burst: got %d bytes in %d of 20000 lines, error = %v", len(output), strings.Count(output, "\n"), err)
+	}
+	info, err := client.Info("burst")
+	if err != nil || info.ExitCode == nil || *info.ExitCode != 7 {
+		t.Fatalf("exit info: %+v, %v", info, err)
+	}
+}
+
+func TestPTYCloseDoesNotSignalRunningLeader(t *testing.T) {
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	command := "exec 0<&- 1>&- 2>&-; sleep 0.3; exit 7"
+	if _, err := client.Create("closed", CreateOptions{Command: command}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := client.WaitRead(context.Background(), "closed", "", WaitOptions{SettleMs: 2000, TimeoutSec: 2}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := client.Info("closed")
+	if err != nil || info.ExitCode == nil || *info.ExitCode != 7 {
+		t.Fatalf("exit info: %+v, %v", info, err)
+	}
+}
+
+func TestKillSignalsGroupAfterLeaderExit(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("macOS ends the session when the leader exits and revokes the PTY")
+	}
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	marker := filepath.Join(t.TempDir(), "terminated")
+	command := `trap '' HUP; (trap 'echo terminated > "$GROUP_MARKER"; exit 0' TERM; echo READY; sleep 4) & exit 7`
+	if _, err := client.Create("orphan", CreateOptions{Command: command, Env: []string{"GROUP_MARKER=" + marker}}); err != nil {
+		t.Fatal(err)
+	}
+	waitForOutput(t, client, "orphan", "READY")
+	time.Sleep(300 * time.Millisecond)
+	if err := client.Kill("orphan"); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "terminated\n" {
+		t.Fatalf("TERM did not reach the descendant: %q, %v", data, err)
+	}
+}
+
+func TestStopFinishesWhileAnotherGroupHoldsPTY(t *testing.T) {
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	command := `exec bash -c 'set -m; (trap "" HUP TERM; echo READY; exec sleep 3) & wait'`
+	if _, err := client.Create("other-group", CreateOptions{Command: command}); err != nil {
+		t.Fatal(err)
+	}
+	waitForOutput(t, client, "other-group", "READY")
+	started := time.Now()
+	if err := client.Stop("other-group"); err != nil || time.Since(started) > time.Second {
+		t.Fatalf("stop returned after %v: %v", time.Since(started), err)
 	}
 }

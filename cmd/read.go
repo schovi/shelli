@@ -126,7 +126,7 @@ func runRead(cmd *cobra.Command, args []string) error {
 	tailLines := readTailFlag
 
 	if blocking {
-		output, pos, err = client.WaitRead(name, readCursorFlag, daemon.WaitOptions{
+		output, pos, err = client.WaitRead(cmd.Context(), name, readCursorFlag, daemon.WaitOptions{
 			WaitPattern: readWaitFlag, SettleMs: readSettleFlag, WaitPrompt: readWaitPromptFlag, TimeoutSec: readTimeoutFlag,
 		})
 		if headLines > 0 || tailLines > 0 {

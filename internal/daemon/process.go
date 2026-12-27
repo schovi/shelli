@@ -81,11 +81,10 @@ func abortProcess(cmd *exec.Cmd) {
 }
 
 func (s *Server) terminateLocked(h *sessionHandle) {
-	if h.process == nil || h.terminationDone != nil {
+	if h.process == nil || h.terminating {
 		return
 	}
-	done := make(chan struct{})
-	h.terminationDone = done
+	h.terminating = true
 	_ = syscall.Kill(-h.pid, syscall.SIGTERM)
 	go func() {
 		time.Sleep(KillGracePeriod / 2)
@@ -93,14 +92,15 @@ func (s *Server) terminateLocked(h *sessionHandle) {
 		_ = syscall.Kill(-h.pid, syscall.SIGHUP)
 		time.Sleep(KillGracePeriod / 2)
 		_ = syscall.Kill(-h.pid, syscall.SIGKILL)
-		close(done)
+		h.terminatedAt = time.Now()
+		close(h.terminationDone)
 	}()
 }
 
 func (s *Server) reap(h *sessionHandle) (*int, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if h.terminationDone != nil {
+	if h.terminating {
 		select {
 		case <-h.terminationDone:
 		default:
@@ -108,7 +108,7 @@ func (s *Server) reap(h *sessionHandle) (*int, bool) {
 		}
 	}
 	var status syscall.WaitStatus
-	// Keep the leader unreaped while a group signal is pending, so its PID cannot be reused.
+	// Keep the leader PID valid for group signals until the PTY closes or termination finishes.
 	pid, err := syscall.Wait4(h.pid, &status, syscall.WNOHANG, nil)
 	if err == syscall.EINTR || (pid == 0 && err == nil) {
 		return nil, false

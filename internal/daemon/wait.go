@@ -79,6 +79,7 @@ func (s *Server) handleWaitRead(req Request, h *sessionHandle, state SessionStat
 		start = 0
 	}
 	data := map[string]any{"position": position, "start_position": start, "state": state, "output": ""}
+	data["changed_at"] = h.outputChangedAt.Format(time.RFC3339Nano)
 	if exitCode != nil {
 		data["exit_code"] = *exitCode
 	}
@@ -101,20 +102,12 @@ func (s *Server) handleWaitRead(req Request, h *sessionHandle, state SessionStat
 		}
 		if req.WaitPrompt {
 			tail := output[max(0, len(output)-promptTailBytes):]
-			tailStart := max(0, position-promptTailBytes)
-			if start > tailStart {
-				tail, err = s.storage.ReadFrom(h.name, tailStart)
-				if err != nil {
-					return Response{Success: false, Error: fmt.Sprintf("read prompt: %v", err)}
-				}
-			}
 			meta, err := s.storage.LoadMeta(h.name)
 			if err != nil {
 				return Response{Success: false, Error: fmt.Sprintf("load meta: %v", err)}
 			}
 			line := vterm.CursorLine(string(tail), meta.Cols)
 			data["prompt"] = looksLikePrompt(line, h.promptBeforeInput)
-			data["changed_at"] = h.outputChangedAt.Format(time.RFC3339Nano)
 		}
 	}
 

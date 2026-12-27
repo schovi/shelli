@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -12,7 +13,7 @@ import (
 
 type toolEntry struct {
 	def     ToolDef
-	handler func(json.RawMessage) (*CallToolResult, error)
+	handler func(context.Context, json.RawMessage) (*CallToolResult, error)
 }
 
 type ToolRegistry struct {
@@ -21,7 +22,7 @@ type ToolRegistry struct {
 	startup sync.Mutex
 }
 
-func (r *ToolRegistry) register(name, description string, schema map[string]interface{}, handler func(json.RawMessage) (*CallToolResult, error)) {
+func (r *ToolRegistry) register(name, description string, schema map[string]interface{}, handler func(context.Context, json.RawMessage) (*CallToolResult, error)) {
 	r.entries = append(r.entries, toolEntry{
 		def:     ToolDef{Name: name, Description: description, InputSchema: schema},
 		handler: handler,
@@ -290,7 +291,7 @@ func NewToolRegistry() *ToolRegistry {
 	r.register("exec", "Send a literal command plus newline and wait for output. Use wait_prompt for shells, REPLs, SSH, and database CLIs.", execSchema, r.callExec)
 	r.register("send", "Send input without waiting or adding a newline. Text inputs interpret escapes. Use input_base64 for exact bytes.", sendSchema, r.callSend)
 	r.register("read", "Read new output, all buffered output, or the first or last lines. Optionally wait for a regex, silence, or a text prompt.", readSchema, r.callRead)
-	r.register("list", "List running and stopped sessions.", listSchema, func(_ json.RawMessage) (*CallToolResult, error) {
+	r.register("list", "List running and stopped sessions.", listSchema, func(_ context.Context, _ json.RawMessage) (*CallToolResult, error) {
 		return r.callList()
 	})
 	r.register("stop", "Stop a running session and keep its output available.", stopSchema, r.callStop)
@@ -310,7 +311,7 @@ func (r *ToolRegistry) List() []ToolDef {
 	return defs
 }
 
-func (r *ToolRegistry) handler(name string) func(json.RawMessage) (*CallToolResult, error) {
+func (r *ToolRegistry) handler(name string) func(context.Context, json.RawMessage) (*CallToolResult, error) {
 	for _, entry := range r.entries {
 		if entry.def.Name == name {
 			return entry.handler
@@ -319,15 +320,15 @@ func (r *ToolRegistry) handler(name string) func(json.RawMessage) (*CallToolResu
 	return nil
 }
 
-func (r *ToolRegistry) Call(name string, args json.RawMessage) (*CallToolResult, error) {
+func (r *ToolRegistry) Call(ctx context.Context, name string, args json.RawMessage) (*CallToolResult, error) {
 	handler := r.handler(name)
 	if handler == nil {
 		return nil, fmt.Errorf("unknown tool: %s", name)
 	}
-	return r.call(handler, args)
+	return r.call(ctx, handler, args)
 }
 
-func (r *ToolRegistry) call(handler func(json.RawMessage) (*CallToolResult, error), args json.RawMessage) (*CallToolResult, error) {
+func (r *ToolRegistry) call(ctx context.Context, handler func(context.Context, json.RawMessage) (*CallToolResult, error), args json.RawMessage) (*CallToolResult, error) {
 	if r.client != nil {
 		r.startup.Lock()
 		err := r.client.EnsureDaemon()
@@ -336,7 +337,10 @@ func (r *ToolRegistry) call(handler func(json.RawMessage) (*CallToolResult, erro
 			return nil, fmt.Errorf("daemon: %w", err)
 		}
 	}
-	return handler(args)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return handler(ctx, args)
 }
 
 type CreateArgs struct {
@@ -350,7 +354,7 @@ type CreateArgs struct {
 	IfNotExists bool     `json:"if_not_exists"`
 }
 
-func (r *ToolRegistry) callCreate(args json.RawMessage) (*CallToolResult, error) {
+func (r *ToolRegistry) callCreate(_ context.Context, args json.RawMessage) (*CallToolResult, error) {
 	var a CreateArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("parse args: %w", err)
@@ -386,7 +390,7 @@ type ExecArgs struct {
 	StripAnsi      bool            `json:"strip_ansi"`
 }
 
-func (r *ToolRegistry) callExec(args json.RawMessage) (*CallToolResult, error) {
+func (r *ToolRegistry) callExec(ctx context.Context, args json.RawMessage) (*CallToolResult, error) {
 	var a ExecArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("parse args: %w", err)
@@ -413,7 +417,7 @@ func (r *ToolRegistry) callExec(args json.RawMessage) (*CallToolResult, error) {
 		settleMs = *a.SettleMs
 	}
 
-	result, err := r.client.Exec(a.Name, daemon.ExecOptions{
+	result, err := r.client.Exec(ctx, a.Name, daemon.ExecOptions{
 		Input:       a.Input,
 		SettleMs:    settleMs,
 		WaitPattern: a.WaitPattern,
@@ -434,7 +438,7 @@ type SendArgs struct {
 	InputBase64 string   `json:"input_base64"`
 }
 
-func (r *ToolRegistry) callSend(args json.RawMessage) (*CallToolResult, error) {
+func (r *ToolRegistry) callSend(_ context.Context, args json.RawMessage) (*CallToolResult, error) {
 	var a SendArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("parse args: %w", err)
@@ -526,7 +530,7 @@ type ReadArgs struct {
 	Cursor         string          `json:"cursor"`
 }
 
-func (r *ToolRegistry) callRead(args json.RawMessage) (*CallToolResult, error) {
+func (r *ToolRegistry) callRead(ctx context.Context, args json.RawMessage) (*CallToolResult, error) {
 	var a ReadArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("parse args: %w", err)
@@ -602,7 +606,7 @@ func (r *ToolRegistry) callRead(args json.RawMessage) (*CallToolResult, error) {
 			timeoutSec = 10
 		}
 
-		output, pos, err := r.client.WaitRead(a.Name, a.Cursor, daemon.WaitOptions{
+		output, pos, err := r.client.WaitRead(ctx, a.Name, a.Cursor, daemon.WaitOptions{
 			WaitPattern: a.WaitPattern, SettleMs: settleMs, WaitPrompt: a.WaitPrompt, TimeoutSec: timeoutSec,
 		})
 
@@ -645,7 +649,7 @@ type StopArgs struct {
 	Name string `json:"name"`
 }
 
-func (r *ToolRegistry) callStop(args json.RawMessage) (*CallToolResult, error) {
+func (r *ToolRegistry) callStop(_ context.Context, args json.RawMessage) (*CallToolResult, error) {
 	var a StopArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("parse args: %w", err)
@@ -664,7 +668,7 @@ type KillArgs struct {
 	Name string `json:"name"`
 }
 
-func (r *ToolRegistry) callKill(args json.RawMessage) (*CallToolResult, error) {
+func (r *ToolRegistry) callKill(_ context.Context, args json.RawMessage) (*CallToolResult, error) {
 	var a KillArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("parse args: %w", err)
@@ -683,7 +687,7 @@ type InfoArgs struct {
 	Name string `json:"name"`
 }
 
-func (r *ToolRegistry) callInfo(args json.RawMessage) (*CallToolResult, error) {
+func (r *ToolRegistry) callInfo(_ context.Context, args json.RawMessage) (*CallToolResult, error) {
 	var a InfoArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("parse args: %w", err)
@@ -704,7 +708,7 @@ type ClearArgs struct {
 	Name string `json:"name"`
 }
 
-func (r *ToolRegistry) callClear(args json.RawMessage) (*CallToolResult, error) {
+func (r *ToolRegistry) callClear(_ context.Context, args json.RawMessage) (*CallToolResult, error) {
 	var a ClearArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("parse args: %w", err)
@@ -725,7 +729,7 @@ type ResizeArgs struct {
 	Rows int    `json:"rows"`
 }
 
-func (r *ToolRegistry) callResize(args json.RawMessage) (*CallToolResult, error) {
+func (r *ToolRegistry) callResize(_ context.Context, args json.RawMessage) (*CallToolResult, error) {
 	var a ResizeArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("parse args: %w", err)
@@ -765,7 +769,7 @@ type SearchArgs struct {
 	StripAnsi  bool   `json:"strip_ansi"`
 }
 
-func (r *ToolRegistry) callSearch(args json.RawMessage) (*CallToolResult, error) {
+func (r *ToolRegistry) callSearch(_ context.Context, args json.RawMessage) (*CallToolResult, error) {
 	var a SearchArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("parse args: %w", err)

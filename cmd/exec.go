@@ -71,7 +71,7 @@ func runExec(cmd *cobra.Command, args []string) error {
 		settleMs = 0
 	}
 
-	result, err := client.Exec(name, daemon.ExecOptions{
+	result, err := client.Exec(cmd.Context(), name, daemon.ExecOptions{
 		Input:       input,
 		SettleMs:    settleMs,
 		WaitPattern: execWaitFlag,

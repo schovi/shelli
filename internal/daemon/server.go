@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -38,7 +39,9 @@ type sessionHandle struct {
 
 	pty             *ptyHandle
 	process         *os.Process
+	terminating     bool
 	terminationDone chan struct{}
+	terminatedAt    time.Time
 	finished        chan struct{}
 	exitCode        *int
 	screen          *vterm.Screen
@@ -276,11 +279,6 @@ func (s *Server) Shutdown() {
 		s.sessions.Wait()
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		for _, h := range s.handles {
-			if h.screen != nil {
-				h.screen.Close()
-			}
-		}
 		if s.lock != nil {
 			s.lock.Close()
 		}
@@ -447,19 +445,19 @@ func (s *Server) handleCreate(req Request) Response {
 	}
 
 	h := &sessionHandle{
-		name:      req.Name,
-		pid:       cmd.Process.Pid,
-		command:   command,
-		state:     StateRunning,
-		createdAt: now,
-		pty:       terminal,
-		process:   cmd.Process,
-		finished:  make(chan struct{}),
-		tuiMode:   req.TUIMode,
+		name:            req.Name,
+		pid:             cmd.Process.Pid,
+		command:         command,
+		state:           StateRunning,
+		createdAt:       now,
+		pty:             terminal,
+		process:         cmd.Process,
+		finished:        make(chan struct{}),
+		terminationDone: make(chan struct{}),
+		tuiMode:         req.TUIMode,
 	}
 	if req.TUIMode {
 		h.screen = vterm.New(cols, rows)
-		go h.screen.ReadResponses(terminal)
 	} else {
 		h.responder = vterm.NewQueryResponder(cols, rows)
 	}
@@ -482,78 +480,13 @@ func (s *Server) handleCreate(req Request) Response {
 func (s *Server) captureOutput(h *sessionHandle) {
 	defer s.sessions.Done()
 	defer close(h.finished)
-	defer h.pty.file.Close()
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("PANIC in captureOutput[%s]: %v\n%s", h.name, r, debug.Stack())
 		}
 	}()
 
-	var replies chan []byte
-	if h.responder != nil {
-		replies = make(chan []byte, 16)
-		defer close(replies)
-		go func() {
-			for reply := range replies {
-				_, _ = h.pty.Write(reply)
-			}
-		}()
-	}
-
-	buf := make([]byte, ReadBufferSize)
-	var exitCode *int
-	var drainUntil, nextReap time.Time
-	for {
-		deadline := time.Now().Add(100 * time.Millisecond)
-		if !drainUntil.IsZero() {
-			deadline = drainUntil
-		}
-		h.pty.file.SetReadDeadline(deadline)
-		count, readErr := h.pty.file.Read(buf)
-		if count > 0 {
-			data := buf[:count]
-			h.outputMu.Lock()
-			if !h.deleted {
-				if h.screen != nil {
-					h.screen.Write(data)
-				} else {
-					if err := s.storage.Append(h.name, data); err != nil && h.outputError != err.Error() {
-						h.outputError = err.Error()
-						log.Printf("append output for session %q: %v", h.name, err)
-					}
-					if reply := h.responder.Reply(data); len(reply) > 0 {
-						select {
-						case replies <- reply:
-						default:
-							// A child that does not read replies must not stall output capture.
-						}
-					}
-				}
-				h.outputChangedAt = time.Now()
-			}
-			h.outputMu.Unlock()
-		}
-		now := time.Now()
-		if !drainUntil.IsZero() {
-			if readErr != nil || !now.Before(drainUntil) {
-				break
-			}
-			continue
-		}
-		if readErr != nil || !now.Before(nextReap) {
-			nextReap = now.Add(100 * time.Millisecond)
-			code, reaped := s.reap(h)
-			if reaped {
-				exitCode = code
-				if readErr != nil {
-					break
-				}
-				drainUntil = now.Add(100 * time.Millisecond)
-			} else if readErr != nil && !isTimeout(readErr) {
-				time.Sleep(10 * time.Millisecond)
-			}
-		}
-	}
+	exitCode := s.drainAndReap(h)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -573,11 +506,85 @@ func (s *Server) captureOutput(h *sessionHandle) {
 	}
 }
 
-func isTimeout(err error) bool {
-	if netErr, ok := err.(interface{ Timeout() bool }); ok {
-		return netErr.Timeout()
+func (s *Server) drainAndReap(h *sessionHandle) *int {
+	replies := make(terminalReplies, 16)
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for reply := range replies {
+			_, _ = h.pty.Write(reply)
+		}
+	}()
+	defer func() {
+		_ = h.pty.file.Close()
+		close(replies)
+		<-writerDone
+	}()
+
+	if h.screen != nil {
+		readerDone := make(chan struct{})
+		go func() {
+			defer close(readerDone)
+			h.screen.ReadResponses(replies)
+		}()
+		defer func() {
+			_ = h.screen.Close()
+			<-readerDone
+		}()
 	}
-	return false
+
+	buf := make([]byte, ReadBufferSize)
+	const drainPeriod = 100 * time.Millisecond
+	var drainUntil time.Time
+	for {
+		if drainUntil.IsZero() {
+			select {
+			case <-h.terminationDone:
+				drainUntil = h.terminatedAt.Add(drainPeriod)
+			default:
+			}
+		}
+		deadline := drainUntil
+		if deadline.IsZero() {
+			deadline = time.Now().Add(drainPeriod)
+		}
+		_ = h.pty.file.SetReadDeadline(deadline)
+		count, readErr := h.pty.file.Read(buf)
+		if count > 0 {
+			data := buf[:count]
+			h.outputMu.Lock()
+			if !h.deleted {
+				if h.screen != nil {
+					h.screen.Write(data)
+				} else {
+					if err := s.storage.Append(h.name, data); err != nil && h.outputError != err.Error() {
+						h.outputError = err.Error()
+						log.Printf("append output for session %q: %v", h.name, err)
+					}
+					if reply := h.responder.Reply(data); len(reply) > 0 {
+						replies.Write(reply)
+					}
+				}
+				h.outputChangedAt = time.Now()
+			}
+			h.outputMu.Unlock()
+		}
+		// macOS revokes the PTY at leader exit even if descendants keep the slave open.
+		if readErr != nil && !errors.Is(readErr, os.ErrDeadlineExceeded) {
+			break
+		}
+		if !drainUntil.IsZero() && !time.Now().Before(drainUntil) {
+			break
+		}
+	}
+
+	// Closing the master while the leader still runs can send it a hangup.
+	for {
+		if code, reaped := s.reap(h); reaped {
+			return code
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func (s *Server) handleList() Response {
@@ -954,14 +961,19 @@ func (s *Server) handleStop(req Request) Response {
 
 func (s *Server) handleKill(req Request) Response {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	h, exists := s.handles[req.Name]
 	if !exists {
+		s.mu.Unlock()
 		return Response{Error: fmt.Sprintf("session %q not found", req.Name)}
 	}
 	s.terminateLocked(h)
-	if err := s.deleteLocked(h); err != nil {
+	err := s.deleteLocked(h)
+	s.mu.Unlock()
+	if err != nil {
 		return Response{Error: fmt.Sprintf("delete session: %v", err)}
+	}
+	if h.finished != nil {
+		<-h.finished
 	}
 	return Response{Success: true}
 }
@@ -973,9 +985,6 @@ func (s *Server) deleteLocked(h *sessionHandle) error {
 		return err
 	}
 	h.deleted = true
-	if h.screen != nil {
-		h.screen.Close()
-	}
 	delete(s.handles, h.name)
 	return nil
 }

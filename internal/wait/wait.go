@@ -1,6 +1,7 @@
 package wait
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -37,7 +38,7 @@ type Config struct {
 	SizeFunc      SizeFunc
 }
 
-func ForOutput(read ReadFunc, cfg Config) (string, int, error) {
+func ForOutput(ctx context.Context, read ReadFunc, cfg Config) (string, int, error) {
 	var pattern *regexp.Regexp
 	if cfg.Pattern != "" {
 		var err error
@@ -60,6 +61,9 @@ func ForOutput(read ReadFunc, cfg Config) (string, int, error) {
 	output := Output{Position: cfg.StartPosition, Start: cfg.StartPosition}
 	changedAt := time.Now()
 	for {
+		if err := ctx.Err(); err != nil {
+			return output.Text, output.Position, err
+		}
 		readNeeded := true
 		if cfg.SizeFunc != nil {
 			position, stopped, err := cfg.SizeFunc()
@@ -68,6 +72,9 @@ func ForOutput(read ReadFunc, cfg Config) (string, int, error) {
 
 		if readNeeded {
 			next, err := read(output.Start)
+			if err := ctx.Err(); err != nil {
+				return output.Text, output.Position, err
+			}
 			if err != nil {
 				return "", 0, err
 			}
@@ -88,7 +95,7 @@ func ForOutput(read ReadFunc, cfg Config) (string, int, error) {
 		}
 
 		quietSince := changedAt
-		if cfg.WaitPrompt && !output.ChangedAt.IsZero() {
+		if !output.ChangedAt.IsZero() {
 			quietSince = output.ChangedAt
 		}
 		if quietPeriod > 0 && output.Position > output.Start && (!cfg.WaitPrompt || output.Prompt) && time.Since(quietSince) >= quietPeriod {
@@ -99,7 +106,13 @@ func ForOutput(read ReadFunc, cfg Config) (string, int, error) {
 		if remaining <= 0 {
 			break
 		}
-		time.Sleep(min(pollInterval, remaining))
+		timer := time.NewTimer(min(pollInterval, remaining))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return output.Text, output.Position, ctx.Err()
+		case <-timer.C:
+		}
 	}
 
 	switch {
