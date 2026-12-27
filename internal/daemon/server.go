@@ -52,10 +52,18 @@ type sessionHandle struct {
 	createdAt time.Time
 	stoppedAt *time.Time
 
-	pty    *ptyHandle
-	cmd    *exec.Cmd
-	done   chan struct{}
-	screen *vterm.Screen // non-nil for TUI sessions
+	pty     *ptyHandle
+	cmd     *exec.Cmd
+	done    chan struct{}
+	screen  *vterm.Screen // non-nil for live and retained TUI screens
+	tuiMode bool
+
+	waitOnce          sync.Once
+	inputMu           sync.Mutex
+	outputMu          sync.Mutex
+	lastInputPosition int64
+	promptBeforeInput string
+	outputChangedAt   time.Time
 }
 
 type Server struct {
@@ -156,6 +164,7 @@ func (s *Server) recoverSessions() error {
 			state:     meta.State,
 			createdAt: meta.CreatedAt,
 			stoppedAt: meta.StoppedAt,
+			tuiMode:   meta.TUIMode,
 		}
 	}
 
@@ -254,7 +263,7 @@ func (s *Server) Shutdown() {
 			}
 			if h.cmd != nil {
 				h.cmd.Process.Kill()
-				h.cmd.Wait()
+				h.waitOnce.Do(func() { h.cmd.Wait() })
 			}
 		}
 	}
@@ -267,30 +276,33 @@ func (s *Server) Shutdown() {
 }
 
 type Request struct {
-	Version    int      `json:"version,omitempty"`
-	Action     string   `json:"action"`
-	Name       string   `json:"name,omitempty"`
-	Command    string   `json:"command,omitempty"`
-	Input      string   `json:"input,omitempty"`
-	Newline    bool     `json:"newline,omitempty"`
-	Mode       string   `json:"mode,omitempty"`
-	HeadLines  int      `json:"head_lines,omitempty"`
-	TailLines  int      `json:"tail_lines,omitempty"`
-	Cursor     string   `json:"cursor,omitempty"`
-	Pattern    string   `json:"pattern,omitempty"`
-	Before     int      `json:"before,omitempty"`
-	After      int      `json:"after,omitempty"`
-	IgnoreCase bool     `json:"ignore_case,omitempty"`
-	StripANSI  bool     `json:"strip_ansi,omitempty"`
-	Cols       int      `json:"cols,omitempty"`
-	Rows       int      `json:"rows,omitempty"`
-	Env        []string `json:"env,omitempty"`
-	Cwd        string   `json:"cwd,omitempty"`
-	TUIMode    bool     `json:"tui_mode,omitempty"`
-	Snapshot    bool `json:"snapshot,omitempty"`
-	SettleMs    int  `json:"settle_ms,omitempty"`
-	TimeoutSec  int  `json:"timeout_sec,omitempty"`
-	IfNotExists bool `json:"if_not_exists,omitempty"`
+	Version     int      `json:"version,omitempty"`
+	Action      string   `json:"action"`
+	Name        string   `json:"name,omitempty"`
+	Command     string   `json:"command,omitempty"`
+	Input       string   `json:"input,omitempty"`
+	Newline     bool     `json:"newline,omitempty"`
+	Mode        string   `json:"mode,omitempty"`
+	HeadLines   int      `json:"head_lines,omitempty"`
+	TailLines   int      `json:"tail_lines,omitempty"`
+	Cursor      string   `json:"cursor,omitempty"`
+	Pattern     string   `json:"pattern,omitempty"`
+	Before      int      `json:"before,omitempty"`
+	After       int      `json:"after,omitempty"`
+	IgnoreCase  bool     `json:"ignore_case,omitempty"`
+	StripANSI   bool     `json:"strip_ansi,omitempty"`
+	Cols        int      `json:"cols,omitempty"`
+	Rows        int      `json:"rows,omitempty"`
+	Env         []string `json:"env,omitempty"`
+	Cwd         string   `json:"cwd,omitempty"`
+	TUIMode     bool     `json:"tui_mode,omitempty"`
+	Snapshot    bool     `json:"snapshot,omitempty"`
+	SettleMs    int      `json:"settle_ms,omitempty"`
+	TimeoutSec  int      `json:"timeout_sec,omitempty"`
+	IfNotExists bool     `json:"if_not_exists,omitempty"`
+
+	StartPosition int64 `json:"start_position,omitempty"`
+	WaitPrompt    bool  `json:"wait_prompt,omitempty"`
 }
 
 type Response struct {
@@ -316,7 +328,7 @@ func (s *Server) handleConn(conn net.Conn) {
 	if req.Version != ProtocolVersion && req.Version != 0 {
 		s.sendResponse(conn, Response{
 			Success: false,
-			Error: fmt.Sprintf("protocol version mismatch: client=%d, daemon=%d. Restart daemon with: shelli daemon --stop && shelli daemon", req.Version, ProtocolVersion),
+			Error:   fmt.Sprintf("protocol version mismatch: client=%d, daemon=%d. Stop the running daemon with SIGTERM (kill -TERM <daemon-pid>), then run shelli daemon with the matching binary", req.Version, ProtocolVersion),
 		})
 		return
 	}
@@ -442,6 +454,7 @@ func (s *Server) handleCreate(req Request) Response {
 		pty:       &ptyHandle{f: ptmx},
 		cmd:       cmd,
 		done:      make(chan struct{}),
+		tuiMode:   req.TUIMode,
 	}
 	if req.TUIMode {
 		h.screen = vterm.New(cols, rows)
@@ -484,7 +497,7 @@ func (s *Server) captureOutput(name string, h *sessionHandle) {
 	f := p.File()
 
 	defer func() {
-		cmd.Wait()
+		h.waitOnce.Do(func() { cmd.Wait() })
 		p.Close()
 
 		s.mu.Lock()
@@ -517,11 +530,14 @@ func (s *Server) captureOutput(name string, h *sessionHandle) {
 		n, err := f.Read(buf)
 		if n > 0 {
 			data := buf[:n]
+			h.outputMu.Lock()
 			if screen != nil {
 				screen.Write(data)
 			} else {
 				storage.Append(name, data)
 			}
+			h.outputChangedAt = time.Now()
+			h.outputMu.Unlock()
 		}
 		if err != nil && !isTimeout(err) {
 			return
@@ -578,8 +594,11 @@ func (s *Server) handleRead(req Request) Response {
 	storage := s.storage
 	s.mu.Unlock()
 
+	if req.Mode == readModeFrom || req.Mode == readModeAdvance {
+		return s.handleWaitRead(req, h, sessState)
+	}
 	if screen != nil {
-		return s.handleReadTUI(req, h, screen)
+		return s.handleReadTUI(req, screen, sessState)
 	}
 
 	meta, err := storage.LoadMeta(req.Name)
@@ -602,14 +621,7 @@ func (s *Server) handleRead(req Request) Response {
 			return Response{Success: false, Error: fmt.Sprintf("get size: %v", err)}
 		}
 
-		readPos := meta.ReadPos
-		if req.Cursor != "" {
-			if meta.Cursors == nil {
-				readPos = 0
-			} else {
-				readPos = meta.Cursors[req.Cursor]
-			}
-		}
+		readPos := readPosition(meta, req.Cursor)
 
 		if readPos >= totalLen {
 			result = ""
@@ -651,7 +663,7 @@ func (s *Server) handleRead(req Request) Response {
 	}}
 }
 
-func (s *Server) handleReadTUI(req Request, h *sessionHandle, screen *vterm.Screen) Response {
+func (s *Server) handleReadTUI(req Request, screen *vterm.Screen, state SessionState) Response {
 	meta, err := s.storage.LoadMeta(req.Name)
 	if err != nil {
 		return Response{Success: false, Error: fmt.Sprintf("load meta: %v", err)}
@@ -667,14 +679,7 @@ func (s *Server) handleReadTUI(req Request, h *sessionHandle, screen *vterm.Scre
 
 	switch mode {
 	case ReadModeNew:
-		readPos := meta.ReadPos
-		if req.Cursor != "" {
-			if meta.Cursors == nil {
-				readPos = 0
-			} else {
-				readPos = meta.Cursors[req.Cursor]
-			}
-		}
+		readPos := readPosition(meta, req.Cursor)
 
 		if readPos >= currentVersion {
 			result = ""
@@ -703,7 +708,7 @@ func (s *Server) handleReadTUI(req Request, h *sessionHandle, screen *vterm.Scre
 	return Response{Success: true, Data: map[string]interface{}{
 		"output":   result,
 		"position": currentVersion,
-		"state":    h.state,
+		"state":    state,
 	}}
 }
 
@@ -880,11 +885,33 @@ func (s *Server) handleSend(req Request) Response {
 		data += "\n"
 	}
 
+	h.inputMu.Lock()
+	defer h.inputMu.Unlock()
+
+	h.outputMu.Lock()
+	position, err := s.outputPosition(h)
+	if err != nil {
+		h.outputMu.Unlock()
+		return Response{Success: false, Error: err.Error()}
+	}
+	h.lastInputPosition = position
+	h.promptBeforeInput = ""
+	if !h.tuiMode {
+		_, cols, sizeErr := pty.Getsize(p.File())
+		if sizeErr == nil {
+			tail, tailErr := s.storage.ReadFrom(h.name, max(0, position-promptTailBytes))
+			if tailErr == nil {
+				h.promptBeforeInput = vterm.CursorLine(string(tail), cols)
+			}
+		}
+	}
+	h.outputMu.Unlock()
+
 	if _, err := p.File().WriteString(data); err != nil {
 		return Response{Success: false, Error: err.Error()}
 	}
 
-	return Response{Success: true}
+	return Response{Success: true, Data: map[string]int64{"start_position": position}}
 }
 
 func (s *Server) handleStop(req Request) Response {
@@ -980,19 +1007,30 @@ func (s *Server) handleSize(req Request) Response {
 		s.mu.Unlock()
 		return Response{Success: false, Error: fmt.Sprintf("session %q not found", req.Name)}
 	}
-	if h.screen != nil {
-		version := h.screen.Version()
-		s.mu.Unlock()
-		return Response{Success: true, Data: map[string]interface{}{"size": version}}
-	}
-	storage := s.storage
+	state := h.state
 	s.mu.Unlock()
 
-	size, err := storage.Size(req.Name)
+	h.outputMu.Lock()
+	defer h.outputMu.Unlock()
+
+	size, err := s.outputPosition(h)
 	if err != nil {
 		return Response{Success: false, Error: fmt.Sprintf("get size: %v", err)}
 	}
-	return Response{Success: true, Data: map[string]interface{}{"size": size}}
+	data := map[string]any{
+		"size":                size,
+		"state":               state,
+		"tui_mode":            h.tuiMode,
+		"last_input_position": h.lastInputPosition,
+	}
+	if req.Mode == readModeFrom {
+		meta, err := s.storage.LoadMeta(req.Name)
+		if err != nil {
+			return Response{Success: false, Error: fmt.Sprintf("load meta: %v", err)}
+		}
+		data["read_position"] = readPosition(meta, req.Cursor)
+	}
+	return Response{Success: true, Data: data}
 }
 
 func (s *Server) handleSearch(req Request) Response {
@@ -1121,7 +1159,7 @@ func (s *Server) handleInfo(req Request) Response {
 
 func (s *Server) handleClear(req Request) Response {
 	s.mu.Lock()
-	_, exists := s.handles[req.Name]
+	h, exists := s.handles[req.Name]
 	if !exists {
 		s.mu.Unlock()
 		return Response{Success: false, Error: fmt.Sprintf("session %q not found", req.Name)}
@@ -1129,10 +1167,16 @@ func (s *Server) handleClear(req Request) Response {
 	storage := s.storage
 	s.mu.Unlock()
 
+	h.outputMu.Lock()
+	defer h.outputMu.Unlock()
+
 	if err := storage.Clear(req.Name); err != nil {
 		return Response{Success: false, Error: fmt.Sprintf("clear: %v", err)}
 	}
 
+	h.lastInputPosition = 0
+	h.promptBeforeInput = ""
+	h.outputChangedAt = time.Time{}
 	return Response{Success: true}
 }
 

@@ -97,6 +97,8 @@ Once connected, Claude can call these operations:
 | `stop` | Stop session, keep output accessible |
 | `kill` | Stop and delete session |
 
+Use `wait_prompt: true` on MCP `exec` and `read` for text prompts.
+
 ### Team setup
 
 To enable shelli for an entire project, commit this to the project's `.claude/settings.json`. Teammates get the marketplace and plugin automatically:
@@ -183,20 +185,26 @@ shelli exec <name> <input> [flags]
 
 Input is sent as literal text with a newline appended. Escape sequences like `\n` are NOT interpreted by shelli - they're passed to the shell as-is (the shell may interpret them, e.g., `echo -e`).
 
-For precise control over escape sequences or TUI apps, use `send` instead.
+Use `send` for precise control over escape sequences or TUI apps.
 
 Flags:
 - `--settle N` - Wait for N ms of silence (default: 500)
-- `--wait "pattern"` - Wait for regex pattern match (mutually exclusive with --settle)
+- `--wait "pattern"` - Match a regex against raw or ANSI-stripped output
+- `--wait-prompt` - Wait for a text prompt after 300 ms of silence
 - `--timeout N` - Max wait time in seconds (default: 10)
 - `--strip-ansi` - Remove terminal escape codes
 - `--json` - Output as JSON
+
+Choose one of `--wait`, `--settle`, or `--wait-prompt`.
+Use `--wait-prompt` for shells, REPLs, SSH sessions, and database CLIs.
+It looks for a learned prompt or a common prompt ending. This heuristic can miss prompts or match similar text.
+Prompt waits require an updated daemon.
 
 Examples:
 ```bash
 shelli exec pyrepl "print('hello')"                # wait for output to settle
 shelli exec pyrepl "print('hello')" --settle 1000  # longer settle
-shelli exec myshell "ls" --wait '\$'               # wait for shell prompt
+shelli exec myshell "ls" --wait-prompt             # wait for shell prompt
 shelli exec db "SELECT 1;" --strip-ansi --json     # clean JSON output
 shelli exec myshell "echo -e 'hello\nworld'"       # \n passed to shell's echo
 ```
@@ -257,13 +265,17 @@ shelli read <name> [flags]
 - `--snapshot` - Force a full redraw via resize, wait for settle, read clean frame
 
 **Blocking modes** (returns new output):
-- `--wait "pattern"` - Wait for regex pattern match
+- `--wait "pattern"` - Match a regex against raw or ANSI-stripped output
+- `--wait-prompt` - Wait for a text prompt after 300 ms of silence. TUI sessions do not support this mode.
 - `--settle N` - Wait for N ms of silence
-- `--head N` / `--tail N` - Limit output lines (applied after wait/settle completes)
+- `--head N` / `--tail N` - Limit output lines after the wait completes
+
+Choose one blocking mode. Pattern and settle waits start at the later of the selected cursor and the last input.
+Prompt waits return output since the last input, even if a previous read returned it.
 
 Other flags:
 - `--timeout N` - Max wait time in seconds (default: 10)
-- `--settle N` - Override default settle time (300ms for snapshot, used with --wait/--settle modes)
+- `--settle N` - Override the snapshot settle time (default: 300 ms)
 - `--strip-ansi` - Remove terminal escape codes
 - `--cursor "name"` - Named cursor for per-consumer read tracking
 - `--json` - Output as JSON
@@ -272,7 +284,7 @@ Examples:
 ```bash
 shelli read myshell                    # new output, instant
 shelli read myshell --all              # all output, instant
-shelli read pyrepl --wait ">>>"        # wait for Python prompt
+shelli read pyrepl --wait-prompt       # wait for Python prompt
 shelli read myshell --settle 300       # wait for 300ms silence
 shelli read tui-app --snapshot --strip-ansi  # clean TUI frame
 ```
@@ -522,8 +534,8 @@ shelli uses a daemon process to maintain PTY handles across CLI invocations:
 shelli create py --cmd "python3"
 
 # Execute commands
-shelli exec py "x = 42"
-shelli exec py "print(x * 2)" --strip-ansi
+shelli exec py "x = 42" --wait-prompt
+shelli exec py "print(x * 2)" --wait-prompt --strip-ansi
 # Output: 84
 
 # Stop session but keep output

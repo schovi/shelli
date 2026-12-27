@@ -44,7 +44,7 @@ shelli provides persistent interactive shell sessions via PTY-backed processes m
 - Commands: create, exec, send, read, list, stop, kill, search, cursor, version, daemon
 
 **Utilities** (`internal/`)
-- `wait/`: Output polling with settle-time and pattern-matching modes. Supports `FullOutput` flag for TUI sessions where output is full screen content rather than a growing buffer.
+- `wait/`: Shared polling for silence, regex matches, and text prompts. The daemon supplies byte ranges for text and full frames for TUI sessions.
 - `vterm/`: VT terminal emulator wrapper using `charmbracelet/x/vt` (see `docs/TUI.md` for details)
   - `screen.go`: `Screen` wraps a thread-safe VT emulator with atomic version counter and terminal query response bridge. Used for TUI sessions (replaces raw byte storage + frame detection + terminal responder).
   - `strip.go`: ANSI escape code removal. Detects cursor positioning sequences and uses a temporary VT emulator for correct rendering; falls back to fast regex stripping for simple output.
@@ -67,13 +67,13 @@ CLI/MCP → daemon.Client → Unix socket → daemon.Server → PTY → subproce
                                     └──────────────────────┘
 ```
 
-PTY sessions accessible via both MCP and CLI, with optional size-based poll optimization. Additional endpoints: `size` (returns version counter for TUI, byte count for non-TUI)
+CLI and MCP use the same daemon client for waits. The client can still poll older daemons for patterns or silence.
 
 ### Key Design Decisions
 
 - **Daemon holds state**: PTY file descriptors can't be passed across processes, so a long-running daemon is required
 - **Two interfaces**: CLI commands for users/testing, MCP for AI agent integration
-- **Settle vs wait modes**: `--settle` waits for silence, `--wait` matches regex patterns
+- **Wait modes**: `--settle` waits for silence. `--wait` matches raw or ANSI-stripped output. `--wait-prompt` checks the cursor line after 300 ms of silence.
 - **Read position tracking**: Each session tracks where the last read ended
 - **Storage abstraction**: Pluggable backends allow testing with memory, persistence with files
 - **Stop vs Kill**: `stop` terminates process but keeps output accessible; `kill` deletes everything
@@ -83,7 +83,8 @@ PTY sessions accessible via both MCP and CLI, with optional size-based poll opti
 - **VT emulator response bridge**: The emulator automatically handles terminal capability queries (DA1, DA2, DSR, etc.) and writes responses to its internal pipe. A `ReadResponses` goroutine bridges these to the PTY master, unblocking apps like yazi.
 - **Snapshot read**: `--snapshot` triggers a resize cycle (SIGWINCH) to force a full TUI redraw, waits for the emulator version to settle, then reads `screen.String()` (plain text). No storage clearing or frame detection needed.
 - **Per-consumer cursors**: Optional `cursor` parameter on read operations. Each named cursor tracks its own read position (byte offset for non-TUI, version counter for TUI), allowing multiple consumers to tail the same session independently. Without a cursor, the global `ReadPos` is used (backward compatible).
-- **Size endpoint**: Lightweight `size` action returns version counter (TUI) or buffer byte count (non-TUI). Used by wait polling to skip expensive full reads when nothing changed.
+- **Wait positions**: The daemon records the output position before each input. A blocking read starts at the later of that position and its read cursor. Prompt waits start at the last input.
+- **Size endpoint**: The `size` action returns the buffer byte count or TUI version and session state. Waits fetch output when the position changes or the session stops.
 
 ## Claude Plugin & Marketplace
 

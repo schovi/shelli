@@ -1,31 +1,47 @@
 package wait
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 )
 
 const DefaultPollInterval = 50 * time.Millisecond
+const promptQuietPeriod = 300 * time.Millisecond
 
-type ReadFunc func() (output string, position int, err error)
-type SizeFunc func() (int, error)
+var ErrSessionExited = errors.New("session exited before pattern matched")
+
+var escapeSequence = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[ -/]*[0-~])`)
+
+type Output struct {
+	Text      string
+	Position  int
+	Start     int
+	Stopped   bool
+	Prompt    bool
+	ChangedAt time.Time
+}
+
+type ReadFunc func(start int) (Output, error)
+type SizeFunc func() (position int, stopped bool, err error)
 
 type Config struct {
 	Pattern       string
 	SettleMs      int
+	WaitPrompt    bool
 	TimeoutSec    int
 	StartPosition int
 	PollInterval  time.Duration
 	SizeFunc      SizeFunc
-	FullOutput    bool // When true, treat output as full content (TUI mode)
 }
 
-func ForOutput(readFn ReadFunc, cfg Config) (string, int, error) {
-	var re *regexp.Regexp
+func ForOutput(read ReadFunc, cfg Config) (string, int, error) {
+	var pattern *regexp.Regexp
 	if cfg.Pattern != "" {
 		var err error
-		re, err = regexp.Compile(cfg.Pattern)
+		pattern, err = regexp.Compile(cfg.Pattern)
 		if err != nil {
 			return "", 0, fmt.Errorf("invalid pattern: %w", err)
 		}
@@ -35,80 +51,68 @@ func ForOutput(readFn ReadFunc, cfg Config) (string, int, error) {
 	if pollInterval == 0 {
 		pollInterval = DefaultPollInterval
 	}
+	deadline := time.Now().Add(time.Duration(cfg.TimeoutSec) * time.Second)
+	quietPeriod := time.Duration(cfg.SettleMs) * time.Millisecond
+	if cfg.WaitPrompt {
+		quietPeriod = promptQuietPeriod
+	}
 
-	timeout := time.Duration(cfg.TimeoutSec) * time.Second
-	deadline := time.Now().Add(timeout)
-	settleDuration := time.Duration(cfg.SettleMs) * time.Millisecond
-
-	lastPos := cfg.StartPosition
-	lastChangeTime := time.Now()
-
-	for time.Now().Before(deadline) {
+	output := Output{Position: cfg.StartPosition, Start: cfg.StartPosition}
+	changedAt := time.Now()
+	for {
+		readNeeded := true
 		if cfg.SizeFunc != nil {
-			size, sizeErr := cfg.SizeFunc()
-			if sizeErr == nil && size == lastPos {
-				time.Sleep(pollInterval)
-				continue
+			position, stopped, err := cfg.SizeFunc()
+			readNeeded = err != nil || stopped || position != output.Position
+		}
+
+		if readNeeded {
+			next, err := read(output.Start)
+			if err != nil {
+				return "", 0, err
 			}
-		}
+			if next.Position != output.Position || next.Start != output.Start {
+				changedAt = time.Now()
+			}
+			output = next
 
-		output, pos, err := readFn()
-		if err != nil {
-			return "", 0, err
-		}
-
-		if pos != lastPos {
-			lastPos = pos
-			lastChangeTime = time.Now()
-		}
-
-		if pos < cfg.StartPosition {
-			cfg.StartPosition = 0
-		}
-
-		newOutput := ""
-		if pos > cfg.StartPosition {
-			if cfg.FullOutput {
-				newOutput = output
-			} else {
-				startIdx := cfg.StartPosition
-				if startIdx > len(output) {
-					startIdx = len(output)
+			if pattern != nil && output.Position > output.Start && matches(pattern, output.Text) {
+				return output.Text, output.Position, nil
+			}
+			if output.Stopped {
+				if pattern != nil {
+					return output.Text, output.Position, fmt.Errorf("%w: %q", ErrSessionExited, cfg.Pattern)
 				}
-				newOutput = output[startIdx:]
+				return output.Text, output.Position, nil
 			}
 		}
 
-		if re != nil && re.MatchString(newOutput) {
-			return newOutput, pos, nil
+		quietSince := changedAt
+		if cfg.WaitPrompt && !output.ChangedAt.IsZero() {
+			quietSince = output.ChangedAt
+		}
+		if quietPeriod > 0 && output.Position > output.Start && (!cfg.WaitPrompt || output.Prompt) && time.Since(quietSince) >= quietPeriod {
+			return output.Text, output.Position, nil
 		}
 
-		if cfg.SettleMs > 0 && pos > cfg.StartPosition && time.Since(lastChangeTime) >= settleDuration {
-			return newOutput, pos, nil
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
 		}
-
-		time.Sleep(pollInterval)
+		time.Sleep(min(pollInterval, remaining))
 	}
 
-	output, pos, _ := readFn()
-	if pos < cfg.StartPosition {
-		cfg.StartPosition = 0
+	switch {
+	case pattern != nil:
+		return output.Text, output.Position, fmt.Errorf("timeout waiting for pattern %q", cfg.Pattern)
+	case cfg.WaitPrompt:
+		return output.Text, output.Position, fmt.Errorf("timeout waiting for prompt")
+	default:
+		return output.Text, output.Position, fmt.Errorf("timeout waiting for output to settle")
 	}
-	newOutput := ""
-	if pos > cfg.StartPosition {
-		if cfg.FullOutput {
-			newOutput = output
-		} else {
-			startIdx := cfg.StartPosition
-			if startIdx > len(output) {
-				startIdx = len(output)
-			}
-			newOutput = output[startIdx:]
-		}
-	}
+}
 
-	if re != nil {
-		return newOutput, pos, fmt.Errorf("timeout waiting for pattern %q", cfg.Pattern)
-	}
-	return newOutput, pos, fmt.Errorf("timeout waiting for output to settle")
+func matches(pattern *regexp.Regexp, output string) bool {
+	return pattern.MatchString(output) ||
+		(strings.Contains(output, "\x1b") && pattern.MatchString(escapeSequence.ReplaceAllString(output, "")))
 }

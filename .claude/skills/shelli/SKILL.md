@@ -19,6 +19,8 @@ MCP tools map directly to CLI commands:
 - `shelli/stop` → `shelli stop`
 - `shelli/kill` → `shelli kill`
 
+Use `wait_prompt: true` on MCP `exec` and `read` to wait for a text prompt.
+
 If MCP tools are not available, use the Bash commands documented below.
 
 ## When to Use shelli
@@ -73,7 +75,7 @@ shelli create vim --cmd "vim" --tui          # TUI mode for editors
 shelli exec <name> <input> [flags]
 ```
 
-Sends a command as literal text with newline appended, waits for output to settle or pattern match.
+Sends literal input with a newline and waits for output.
 
 Input is sent exactly as provided - escape sequences like `\n` are NOT interpreted by shelli. They're passed to the shell as-is (the shell may interpret them, e.g., `echo -e`).
 
@@ -81,10 +83,13 @@ For precise control over escape sequences or TUI apps, use `send` instead.
 
 Flags:
 - `--settle N`: Wait for N ms of silence (default: 500)
-- `--wait "pattern"`: Wait for regex pattern match (mutually exclusive with --settle)
+- `--wait "pattern"`: Match a regex against raw or ANSI-stripped output
+- `--wait-prompt`: Wait for a text prompt after 300 ms of silence
 - `--timeout N`: Max wait time in seconds (default: 10)
 - `--strip-ansi`: Remove terminal escape codes from output
 - `--json`: Output as JSON with input, output, position fields
+
+Choose one of `--wait`, `--settle`, or `--wait-prompt`.
 
 Examples:
 ```bash
@@ -94,9 +99,9 @@ shelli exec pyrepl "print('hello')"
 # Longer settle for slow commands
 shelli exec db "SELECT * FROM large_table;" --settle 2000
 
-# Wait for specific prompt pattern
-shelli exec myshell "ls" --wait '\$\s*$'
-shelli exec pyrepl "x = 1" --wait '>>>'
+# Wait for a text prompt
+shelli exec myshell "ls" --wait-prompt
+shelli exec pyrepl "x = 1" --wait-prompt
 
 # Clean output for parsing
 shelli exec session "command" --strip-ansi --json
@@ -151,12 +156,16 @@ shelli read <name> [flags]
 
 **Snapshot mode** (TUI only):
 - `--snapshot`: Force full redraw via resize, wait for settle, read clean frame
-  - Requires `--tui` on create. Incompatible with `--follow`, `--all`, `--wait`.
+  - Requires `--tui` on create. Incompatible with `--follow`, `--all`, `--wait`, and `--wait-prompt`.
   - Compatible with `--settle` (overrides default 300ms), `--strip-ansi`, `--json`, `--head`, `--tail`, `--timeout`.
 
 **Blocking modes**:
-- `--wait "pattern"`: Wait for regex pattern match
+- `--wait "pattern"`: Match a regex against raw or ANSI-stripped output
 - `--settle N`: Wait for N ms of silence
+- `--wait-prompt`: Wait for a text prompt after 300 ms of silence. TUI sessions do not support this mode.
+
+Choose one blocking mode. Pattern and settle waits start at the later of the selected cursor and the last input.
+Prompt waits return output since the last input, even if a previous read returned it.
 
 Other flags:
 - `--timeout N`: Max wait time (default: 10s)
@@ -169,7 +178,7 @@ Examples:
 shelli read myshell                    # new output, instant
 shelli read myshell --all              # all output, instant
 shelli read myshell --follow           # stream continuously (Ctrl+C to stop)
-shelli read pyrepl --wait ">>>"        # wait for Python prompt
+shelli read pyrepl --wait-prompt       # wait for Python prompt
 shelli read myshell --settle 300       # wait for 300ms silence
 shelli read myshell --strip-ansi       # clean output
 shelli read tui-app --snapshot --strip-ansi       # clean TUI frame
@@ -368,6 +377,11 @@ This sends `"message"` and `"\r"` as separate writes, matching the MCP `inputs` 
 
 ## Best Practices
 
+### Prompt waits
+
+Use `--wait-prompt` for shells, REPLs, SSH sessions, and database CLIs.
+It looks for a learned prompt or a common prompt ending. The heuristic can miss prompts or match similar text.
+
 ### Settle Times
 
 Default settle time is 500ms. Adjust based on expected response time:
@@ -382,7 +396,7 @@ Default settle time is 500ms. Adjust based on expected response time:
 
 ### Wait Patterns
 
-Use `--wait` instead of `--settle` when you know the expected output pattern:
+Use `--wait` when you need a specific result or a prompt the heuristic misses:
 
 ```bash
 # Shell prompts
@@ -436,11 +450,11 @@ shelli create test --cmd "ssh"    # Too generic
 ```bash
 # Create and wait for prompt
 shelli create py --cmd "python3"
-shelli read py --wait '>>>'
+shelli read py --wait-prompt
 
 # Execute commands
-shelli exec py "import pandas as pd" --wait '>>>'
-shelli exec py "df = pd.read_csv('data.csv')" --wait '>>>'
+shelli exec py "import pandas as pd" --wait-prompt
+shelli exec py "df = pd.read_csv('data.csv')" --wait-prompt
 shelli exec py "df.describe()" --strip-ansi
 
 # Clean up
@@ -452,10 +466,10 @@ shelli kill py
 ```bash
 # Create SSH connection
 shelli create remote --cmd "ssh user@server.example.com"
-shelli read remote --wait '\$\s*$' --timeout 30  # wait for login
+shelli read remote --wait-prompt --timeout 30  # wait for login
 
 # Run commands
-shelli exec remote "cd /var/log" --wait '\$'
+shelli exec remote "cd /var/log" --wait-prompt
 shelli exec remote "tail -n 50 app.log" --strip-ansi
 shelli exec remote "grep ERROR app.log | wc -l" --strip-ansi
 
@@ -469,16 +483,16 @@ shelli kill remote
 ```bash
 # Connect to PostgreSQL
 shelli create db --cmd "psql -h localhost -U myuser -d mydb"
-shelli read db --wait '=>\s*$' --timeout 10
+shelli read db --wait-prompt --timeout 10
 
 # Run queries
-shelli exec db "SELECT count(*) FROM users;" --wait '=>' --strip-ansi
-shelli exec db "\\dt" --wait '=>' --strip-ansi  # list tables
+shelli exec db "SELECT count(*) FROM users;" --wait-prompt --strip-ansi
+shelli exec db "\\dt" --wait-prompt --strip-ansi  # list tables
 
 # Transaction workflow
-shelli exec db "BEGIN;" --wait '=>'
-shelli exec db "UPDATE users SET active = true WHERE id = 1;" --wait '=>'
-shelli exec db "COMMIT;" --wait '=>'
+shelli exec db "BEGIN;" --wait-prompt
+shelli exec db "UPDATE users SET active = true WHERE id = 1;" --wait-prompt
+shelli exec db "COMMIT;" --wait-prompt
 
 # Clean up
 shelli exec db "\\q"

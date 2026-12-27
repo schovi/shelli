@@ -7,8 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"time"
-
-	"github.com/schovi/shelli/internal/wait"
 )
 
 type Client struct {
@@ -187,6 +185,11 @@ func (c *Client) Snapshot(name string, settleMs, timeoutSec, headLines, tailLine
 }
 
 func (c *Client) Send(name, input string, newline bool) error {
+	_, err := c.sendInput(name, input, newline)
+	return err
+}
+
+func (c *Client) sendInput(name, input string, newline bool) (*Response, error) {
 	resp, err := c.send(Request{
 		Action:  "send",
 		Name:    name,
@@ -194,12 +197,12 @@ func (c *Client) Send(name, input string, newline bool) error {
 		Newline: newline,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !resp.Success {
-		return fmt.Errorf("%s", resp.Error)
+		return nil, fmt.Errorf("%s", resp.Error)
 	}
-	return nil
+	return resp, nil
 }
 
 func (c *Client) Stop(name string) error {
@@ -372,78 +375,6 @@ func (c *Client) ReadWithCursor(name, mode, cursor string, headLines, tailLines 
 		return "", 0, fmt.Errorf("missing or invalid position field")
 	}
 	return output, int(posFloat), nil
-}
-
-func (c *Client) Size(name string) (int, error) {
-	resp, err := c.send(Request{Action: "size", Name: name})
-	if err != nil {
-		return 0, err
-	}
-	if !resp.Success {
-		return 0, fmt.Errorf("%s", resp.Error)
-	}
-	data, err := extractMapData(resp)
-	if err != nil {
-		return 0, err
-	}
-	sizeFloat, ok := data["size"].(float64)
-	if !ok {
-		return 0, fmt.Errorf("missing size field")
-	}
-	return int(sizeFloat), nil
-}
-
-type ExecOptions struct {
-	Input       string
-	SettleMs    int
-	WaitPattern string
-	TimeoutSec  int
-	SettleSet   bool
-}
-
-type ExecResult struct {
-	Input    string
-	Output   string
-	Position int
-}
-
-func (c *Client) Exec(name string, opts ExecOptions) (*ExecResult, error) {
-	_, startPos, err := c.Read(name, "all", 0, 0)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := c.Send(name, opts.Input, true); err != nil {
-		return nil, err
-	}
-
-	settleMs := opts.SettleMs
-	if opts.WaitPattern == "" && settleMs == 0 && !opts.SettleSet {
-		settleMs = 500
-	}
-
-	timeoutSec := opts.TimeoutSec
-	if timeoutSec == 0 {
-		timeoutSec = 10
-	}
-
-	output, pos, err := wait.ForOutput(
-		func() (string, int, error) { return c.Read(name, "all", 0, 0) },
-		wait.Config{
-			Pattern:       opts.WaitPattern,
-			SettleMs:      settleMs,
-			TimeoutSec:    timeoutSec,
-			StartPosition: startPos,
-			SizeFunc:      func() (int, error) { return c.Size(name) },
-		},
-	)
-
-	result := &ExecResult{Input: opts.Input, Output: output, Position: pos}
-	if err != nil {
-		return result, err
-	}
-
-	return result, nil
 }
 
 func (c *Client) send(req Request) (*Response, error) {

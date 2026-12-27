@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -55,10 +56,10 @@ func TestExecArgsValidation(t *testing.T) {
 
 func TestSendArgsBase64Decoding(t *testing.T) {
 	tests := []struct {
-		name        string
-		args        SendArgs
-		wantInput   string
-		wantErr     string
+		name      string
+		args      SendArgs
+		wantInput string
+		wantErr   string
 	}{
 		{
 			name:      "regular input",
@@ -186,5 +187,21 @@ func TestSendArgsJSONUnmarshal(t *testing.T) {
 	}
 	if args.InputBase64 != "aGVsbG8=" {
 		t.Errorf("got InputBase64 %q, want %q", args.InputBase64, "aGVsbG8=")
+	}
+}
+
+func TestWaitPromptRejectsOtherWaitModes(t *testing.T) {
+	registry := NewToolRegistry()
+	for name, call := range map[string]func(json.RawMessage) (*CallToolResult, error){
+		"exec": registry.callExec,
+		"read": registry.callRead,
+	} {
+		for _, option := range []string{`"wait_pattern":"ready"`, `"settle_ms":0`} {
+			args := json.RawMessage(`{"name":"test","input":"echo ready","wait_prompt":true,` + option + `}`)
+			_, err := call(args)
+			if err == nil || !strings.Contains(err.Error(), "wait_prompt cannot be combined") {
+				t.Errorf("%s with %s: %v", name, option, err)
+			}
+		}
 	}
 }

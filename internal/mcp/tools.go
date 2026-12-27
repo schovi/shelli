@@ -5,10 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/schovi/shelli/internal/vterm"
 	"github.com/schovi/shelli/internal/daemon"
 	"github.com/schovi/shelli/internal/escape"
-	"github.com/schovi/shelli/internal/wait"
+	"github.com/schovi/shelli/internal/vterm"
 )
 
 type toolEntry struct {
@@ -82,11 +81,15 @@ var execSchema = map[string]interface{}{
 		},
 		"settle_ms": map[string]interface{}{
 			"type":        "integer",
-			"description": "Wait for N ms of silence (default: 500). Mutually exclusive with wait_pattern.",
+			"description": "Wait for N ms of silence (default: 500). Mutually exclusive with wait_pattern or wait_prompt.",
 		},
 		"wait_pattern": map[string]interface{}{
 			"type":        "string",
-			"description": "Wait for regex pattern match (e.g., '>>>' for Python prompt). Mutually exclusive with settle_ms.",
+			"description": "Wait for regex pattern match (e.g., '>>>' for Python prompt). Mutually exclusive with settle_ms or wait_prompt.",
+		},
+		"wait_prompt": map[string]interface{}{
+			"type":        "boolean",
+			"description": "Heuristic prompt detection for shells, REPLs, SSH, and database CLIs. Waits for 300 ms of quiet. Mutually exclusive with wait_pattern or settle_ms. Unsupported for TUI sessions.",
 		},
 		"timeout_sec": map[string]interface{}{
 			"type":        "integer",
@@ -145,15 +148,19 @@ var readSchema = map[string]interface{}{
 		},
 		"wait_pattern": map[string]interface{}{
 			"type":        "string",
-			"description": "Wait for regex pattern match before returning",
+			"description": "Wait for a regex match in raw or ANSI-stripped output. Mutually exclusive with settle_ms or wait_prompt.",
 		},
 		"settle_ms": map[string]interface{}{
 			"type":        "integer",
-			"description": "Wait for N ms of silence before returning",
+			"description": "Wait for N ms of silence. Mutually exclusive with wait_pattern or wait_prompt.",
+		},
+		"wait_prompt": map[string]interface{}{
+			"type":        "boolean",
+			"description": "Heuristic prompt detection. Returns output since the last input after 300 ms of silence, even if already read. Use for shells, REPLs, SSH, and database CLIs. Mutually exclusive with wait_pattern or settle_ms. Unsupported for TUI sessions.",
 		},
 		"timeout_sec": map[string]interface{}{
 			"type":        "integer",
-			"description": "Max wait time in seconds (default: 10, only used with wait_pattern or settle_ms)",
+			"description": "Max wait time in seconds (default: 10, only used with wait_pattern, settle_ms, or wait_prompt)",
 		},
 		"strip_ansi": map[string]interface{}{
 			"type":        "boolean",
@@ -161,7 +168,7 @@ var readSchema = map[string]interface{}{
 		},
 		"snapshot": map[string]interface{}{
 			"type":        "boolean",
-			"description": "Force TUI redraw via resize and read clean frame. Requires TUI mode (--tui on create). Incompatible with all, wait_pattern.",
+			"description": "Force TUI redraw via resize and read clean frame. Requires TUI mode (--tui on create). Incompatible with all, wait_pattern, or wait_prompt.",
 		},
 		"cursor": map[string]interface{}{
 			"type":        "string",
@@ -277,9 +284,9 @@ var searchSchema = map[string]interface{}{
 func NewToolRegistry() *ToolRegistry {
 	r := &ToolRegistry{client: daemon.NewClient()}
 	r.register("create", "Create a new interactive shell session. Use for REPLs, SSH, database CLIs, or any stateful workflow.", createSchema, r.callCreate)
-	r.register("exec", "Send a command to a session and wait for output. Adds newline automatically, waits for output to settle or pattern match. Input is sent as literal text (no escape interpretation). For TUI apps or precise control, use 'send' with separate arguments: send session \"hello\" \"\\r\"", execSchema, r.callExec)
+	r.register("exec", "Send a command to a session and wait for output. Adds newline automatically, waits for output to settle, a regex match, or a text prompt with wait_prompt. Input is sent as literal text (no escape interpretation). For TUI apps or precise control, use 'send' with separate arguments: send session \"hello\" \"\\r\"", execSchema, r.callExec)
 	r.register("send", "Send raw input to a session without waiting. Low-level command for precise control. Escape sequences (\\n, \\r, \\x03, etc.) are always interpreted. No newline added automatically.", sendSchema, r.callSend)
-	r.register("read", "Read output from a session. Can read new output, all output, or wait for specific patterns.", readSchema, r.callRead)
+	r.register("read", "Read output from a session. Read new or all output, or wait for a regex, silence, or a text prompt.", readSchema, r.callRead)
 	r.register("list", "List all active sessions with their status", listSchema, func(_ json.RawMessage) (*CallToolResult, error) {
 		return r.callList()
 	})
@@ -353,6 +360,7 @@ type ExecArgs struct {
 	Input       string `json:"input"`
 	SettleMs    *int   `json:"settle_ms"`
 	WaitPattern string `json:"wait_pattern"`
+	WaitPrompt  bool   `json:"wait_prompt"`
 	TimeoutSec  int    `json:"timeout_sec"`
 	StripAnsi   bool   `json:"strip_ansi"`
 }
@@ -365,6 +373,10 @@ func (r *ToolRegistry) callExec(args json.RawMessage) (*CallToolResult, error) {
 
 	if a.WaitPattern != "" && a.SettleMs != nil && *a.SettleMs > 0 {
 		return nil, fmt.Errorf("wait_pattern and settle_ms are mutually exclusive")
+	}
+
+	if a.WaitPrompt && (a.WaitPattern != "" || a.SettleMs != nil) {
+		return nil, fmt.Errorf("wait_prompt cannot be combined with wait_pattern or settle_ms")
 	}
 
 	if a.Input == "" {
@@ -380,6 +392,7 @@ func (r *ToolRegistry) callExec(args json.RawMessage) (*CallToolResult, error) {
 		Input:       a.Input,
 		SettleMs:    settleMs,
 		WaitPattern: a.WaitPattern,
+		WaitPrompt:  a.WaitPrompt,
 		TimeoutSec:  a.TimeoutSec,
 		SettleSet:   a.SettleMs != nil,
 	})
@@ -508,7 +521,8 @@ type ReadArgs struct {
 	Head        int    `json:"head"`
 	Tail        int    `json:"tail"`
 	WaitPattern string `json:"wait_pattern"`
-	SettleMs    int    `json:"settle_ms"`
+	WaitPrompt  bool   `json:"wait_prompt"`
+	SettleMs    *int   `json:"settle_ms"`
 	TimeoutSec  int    `json:"timeout_sec"`
 	StripAnsi   bool   `json:"strip_ansi"`
 	Snapshot    bool   `json:"snapshot"`
@@ -539,12 +553,21 @@ func (r *ToolRegistry) callRead(args json.RawMessage) (*CallToolResult, error) {
 		return nil, fmt.Errorf("head and tail require positive integers")
 	}
 
-	if a.WaitPattern != "" && a.SettleMs > 0 {
+	settleMs := 0
+	if a.SettleMs != nil {
+		settleMs = *a.SettleMs
+	}
+	if a.WaitPattern != "" && settleMs > 0 {
 		return nil, fmt.Errorf("wait_pattern and settle_ms are mutually exclusive")
 	}
 
-	if a.All && (a.WaitPattern != "" || a.SettleMs > 0) {
-		return nil, fmt.Errorf("all cannot be combined with wait_pattern or settle_ms")
+	if a.WaitPrompt && (a.WaitPattern != "" || a.SettleMs != nil) {
+		return nil, fmt.Errorf("wait_prompt cannot be combined with wait_pattern or settle_ms")
+	}
+
+	blocking := a.WaitPattern != "" || settleMs > 0 || a.WaitPrompt
+	if a.All && blocking {
+		return nil, fmt.Errorf("all cannot be combined with wait_pattern, settle_ms, or wait_prompt")
 	}
 
 	if a.Cursor != "" && a.Snapshot {
@@ -555,11 +578,11 @@ func (r *ToolRegistry) callRead(args json.RawMessage) (*CallToolResult, error) {
 		if a.All {
 			return nil, fmt.Errorf("snapshot and all are mutually exclusive")
 		}
-		if a.WaitPattern != "" {
-			return nil, fmt.Errorf("snapshot and wait_pattern are mutually exclusive")
+		if a.WaitPattern != "" || a.WaitPrompt {
+			return nil, fmt.Errorf("snapshot cannot be combined with wait_pattern or wait_prompt")
 		}
 
-		output, pos, err := r.client.Snapshot(a.Name, a.SettleMs, a.TimeoutSec, a.Head, a.Tail)
+		output, pos, err := r.client.Snapshot(a.Name, settleMs, a.TimeoutSec, a.Head, a.Tail)
 		if err != nil {
 			return nil, err
 		}
@@ -583,27 +606,15 @@ func (r *ToolRegistry) callRead(args json.RawMessage) (*CallToolResult, error) {
 		mode = daemon.ReadModeAll
 	}
 
-	if a.WaitPattern != "" || a.SettleMs > 0 {
-		_, startPos, err := r.client.Read(a.Name, "all", 0, 0)
-		if err != nil {
-			return nil, err
-		}
-
+	if blocking {
 		timeoutSec := a.TimeoutSec
 		if timeoutSec == 0 {
 			timeoutSec = 10
 		}
 
-		output, pos, err := wait.ForOutput(
-			func() (string, int, error) { return r.client.Read(a.Name, "all", 0, 0) },
-			wait.Config{
-				Pattern:       a.WaitPattern,
-				SettleMs:      a.SettleMs,
-				TimeoutSec:    timeoutSec,
-				StartPosition: startPos,
-				SizeFunc:      func() (int, error) { return r.client.Size(a.Name) },
-			},
-		)
+		output, pos, err := r.client.WaitRead(a.Name, a.Cursor, daemon.WaitOptions{
+			WaitPattern: a.WaitPattern, SettleMs: settleMs, WaitPrompt: a.WaitPrompt, TimeoutSec: timeoutSec,
+		})
 
 		var warning string
 		if err != nil {
@@ -611,14 +622,6 @@ func (r *ToolRegistry) callRead(args json.RawMessage) (*CallToolResult, error) {
 				return nil, err
 			}
 			warning = err.Error()
-		}
-
-		if warning == "" {
-			if a.Cursor != "" {
-				r.client.ReadWithCursor(a.Name, "new", a.Cursor, 0, 0)
-			} else {
-				r.client.Read(a.Name, "new", 0, 0)
-			}
 		}
 
 		if a.Head > 0 || a.Tail > 0 {

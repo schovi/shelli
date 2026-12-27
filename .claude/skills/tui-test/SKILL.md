@@ -73,7 +73,7 @@ Compile all results into:
 
 You are testing shelli's TUI support for a specific app. Run these 9 tests in order. Use `./shelli` (local build) for all commands.
 
-**IMPORTANT**: Always use `--tui` flag on create. Without it, `--snapshot` won't work.
+**IMPORTANT**: Always use `--tui` flag on create. `--snapshot` requires it. Use `--wait "pattern"` to check screen text. TUI sessions do not support `--wait-prompt`.
 
 ### Test 1: Create Session
 

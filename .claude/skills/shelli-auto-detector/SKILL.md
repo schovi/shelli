@@ -17,8 +17,8 @@ This skill enables automatic detection of when shelli should be used instead of 
 ```bash
 # User says: "SSH to server.example.com and check disk usage"
 shelli create ssh-server --cmd "ssh user@server.example.com"
-shelli read ssh-server --wait '\$\s*$' --timeout 30
-shelli exec ssh-server "df -h" --strip-ansi --wait '\$'
+shelli read ssh-server --wait-prompt --timeout 30
+shelli exec ssh-server "df -h" --strip-ansi --wait-prompt
 ```
 
 ### REPLs / Interactive Interpreters
@@ -42,8 +42,8 @@ shelli exec ssh-server "df -h" --strip-ansi --wait '\$'
 ```bash
 # User says: "Start Python and help me analyze this data"
 shelli create python-session --cmd "python3"
-shelli read python-session --wait '>>>'
-shelli exec python-session "import pandas as pd" --wait '>>>'
+shelli read python-session --wait-prompt
+shelli exec python-session "import pandas as pd" --wait-prompt
 ```
 
 ### Database CLIs
@@ -66,8 +66,8 @@ shelli exec python-session "import pandas as pd" --wait '>>>'
 ```bash
 # User says: "Connect to the users database and show me the schema"
 shelli create db-users --cmd "psql -d users"
-shelli read db-users --wait '=>\s*$' --timeout 10
-shelli exec db-users "\\dt" --wait '=>' --strip-ansi
+shelli read db-users --wait-prompt --timeout 10
+shelli exec db-users "\\dt" --wait-prompt --strip-ansi
 ```
 
 ### Stateful Workflows
@@ -89,8 +89,8 @@ shelli exec db-users "\\dt" --wait '=>' --strip-ansi
 ```bash
 # User says: "Set up the build environment and then compile"
 shelli create build-env --cmd "bash"
-shelli exec build-env "export PATH=$PATH:/opt/tools/bin" --wait '\$'
-shelli exec build-env "source setup.sh" --wait '\$'
+shelli exec build-env "export PATH=$PATH:/opt/tools/bin" --wait-prompt
+shelli exec build-env "source setup.sh" --wait-prompt
 shelli exec build-env "make build" --settle 5000
 ```
 
@@ -232,8 +232,9 @@ Or for ambiguous cases:
 
 ### During Use
 
-- Use `--wait` patterns when prompt is predictable
-- Use `--settle` when output timing is uncertain
+- Use `--wait-prompt` for shells, REPLs, SSH sessions, and database CLIs. The prompt heuristic can miss unusual prompts.
+- Use `--wait` for a specific response or a prompt the heuristic misses.
+- Use `--settle` when a quiet period is enough.
 - Increase timeout for slow operations
 - Send Ctrl+C (`\x03`) if something gets stuck
 
@@ -281,7 +282,7 @@ shelli create session --cmd "original-command"
 | MCP Tool | Equivalent Bash |
 |----------|-----------------|
 | `shelli/create {"name": "py", "command": "python3"}` | `shelli create py --cmd "python3"` |
-| `shelli/exec {"name": "py", "input": "x = 1", "wait_pattern": ">>>"}` | `shelli exec py "x = 1" --wait '>>>'` |
+| `shelli/exec {"name": "py", "input": "x = 1", "wait_prompt": true}` | `shelli exec py "x = 1" --wait-prompt` |
 | `shelli/send {"name": "py", "input": "\\x03"}` | `shelli send py "\\x03"` |
 | `shelli/send {"name": "py", "inputs": ["msg", "\\r"]}` | `shelli send py "msg" "\\r"` |
 | `shelli/read {"name": "py", "all": true, "strip_ansi": true}` | `shelli read py --all --strip-ansi` |

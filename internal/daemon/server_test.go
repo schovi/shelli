@@ -1,16 +1,30 @@
 package daemon
 
 import (
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
+func socketTestDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "shelli-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func setupTestServer(t *testing.T) (*Client, func()) {
 	t.Helper()
 
-	tmpDir := t.TempDir()
+	tmpDir := socketTestDir(t)
 
 	storage := NewMemoryStorage(1024 * 1024)
 	srv, err := NewServer(
@@ -428,4 +442,241 @@ func TestSessionErrorCases(t *testing.T) {
 			t.Fatalf("second stop should succeed: %v", err)
 		}
 	})
+}
+
+func TestWaitRangeUsesBytePositions(t *testing.T) {
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	if _, err := client.Create("binary", CreateOptions{Command: "sh", Env: []string{"PS1=ready$ "}}); err != nil {
+		t.Fatal(err)
+	}
+	waitForOutput(t, client, "binary", "ready$ ")
+	if err := client.Send("binary", `printf '\377\n'`, true); err != nil {
+		t.Fatal(err)
+	}
+	waitForOutput(t, client, "binary", "\ufffd\r\nready$ ")
+	start, err := client.Size("binary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Send("binary", `echo fresh; printf '\377\n'`, true); err != nil {
+		t.Fatal(err)
+	}
+	waitForOutput(t, client, "binary", "\r\nfresh\r\n\ufffd")
+	response, err := client.send(Request{Action: "read", Name: "binary", Mode: "from", StartPosition: int64(start)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := extractMapData(response)
+	if err != nil || !strings.HasPrefix(data["output"].(string), "echo fresh") || data["start_position"] != float64(start) {
+		t.Fatalf("ranged read after invalid UTF-8: response %+v, error %v", response, err)
+	}
+	ranged, err := client.readFrom("binary", start, false)
+	if err != nil || !strings.Contains(ranged.Text, "\xff") {
+		t.Fatalf("ranged read lost a byte: %q, %v", ranged.Text, err)
+	}
+	output, position, err := client.Read("binary", ReadModeNew, 0, 0)
+	if err != nil || !strings.Contains(output, "ready$ printf") || position <= start {
+		t.Fatalf("ranged read moved the cursor: %q, %d, %v", output, position, err)
+	}
+	if err := client.Clear("binary"); err != nil {
+		t.Fatal(err)
+	}
+	response, err = client.send(Request{Action: "read", Name: "binary", Mode: "from", StartPosition: int64(position)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err = extractMapData(response)
+	if err != nil || data["start_position"] != float64(0) || data["position"] != float64(0) {
+		t.Fatalf("ranged read after clear: response %+v, error %v", response, err)
+	}
+}
+
+func TestWaitReadsOutputSinceInput(t *testing.T) {
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	if _, err := client.Create("after-input", CreateOptions{Command: "sh", Env: []string{"PS1=OLD-PROMPT$ "}}); err != nil {
+		t.Fatal(err)
+	}
+	waitForOutput(t, client, "after-input", "OLD-PROMPT")
+	if err := client.Send("after-input", "echo ready", true); err != nil {
+		t.Fatal(err)
+	}
+	waitForOutput(t, client, "after-input", "\r\nready")
+	if _, _, err := client.ReadWithCursor("after-input", ReadModeNew, "ahead", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, cursor := range []string{"", "behind"} {
+		options := WaitOptions{WaitPattern: "ready", TimeoutSec: 1}
+		if cursor == "behind" {
+			options = WaitOptions{SettleMs: 20, TimeoutSec: 1}
+		}
+		output, _, err := client.WaitRead("after-input", cursor, options)
+		if err != nil || !strings.HasPrefix(output, "echo ready") {
+			t.Fatalf("cursor %q: output = %q, error = %v", cursor, output, err)
+		}
+	}
+	output, _, err := client.WaitRead("after-input", "ahead", WaitOptions{WaitPattern: "ready", TimeoutSec: 1})
+	if output != "" || err == nil || !strings.Contains(err.Error(), "timeout") {
+		t.Fatalf("advanced cursor: output = %q, error = %v", output, err)
+	}
+}
+
+func TestExecWaitForTUIScreen(t *testing.T) {
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	if _, err := client.Create("tui", CreateOptions{Command: "cat", TUIMode: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Send("tui", "HEADER", true); err != nil {
+		t.Fatal(err)
+	}
+	waitForOutput(t, client, "tui", "HEADER")
+	result, err := client.Exec("tui", ExecOptions{Input: "payload", WaitPattern: "(?s)^HEADER.*payload", TimeoutSec: 1})
+	if err != nil || !strings.HasPrefix(result.Output, "HEADER") {
+		t.Fatalf("TUI wait: result = %+v, error = %v", result, err)
+	}
+	if _, err := client.Exec("tui", ExecOptions{Input: "unexpected", WaitPrompt: true}); err == nil || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("TUI prompt wait: %v", err)
+	}
+	output, _, err := client.Read("tui", ReadModeAll, 0, 0)
+	if err != nil || strings.Contains(output, "unexpected") {
+		t.Fatalf("unsupported wait sent input: %q, %v", output, err)
+	}
+}
+
+func TestExecWaitReturnsWhenSessionExits(t *testing.T) {
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	for _, test := range []struct {
+		name, pattern     string
+		prompt, wantError bool
+	}{
+		{name: "settle"},
+		{name: "prompt", prompt: true},
+		{name: "match", pattern: "\r\nlast"},
+		{name: "no-match", pattern: "missing", wantError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := client.Create(test.name, CreateOptions{Command: "sh", Env: []string{"PS1=ready$ "}}); err != nil {
+				t.Fatal(err)
+			}
+			waitForOutput(t, client, test.name, "ready$ ")
+			start := time.Now()
+			result, err := client.Exec(test.name, ExecOptions{
+				Input: "echo last; exit", WaitPattern: test.pattern, WaitPrompt: test.prompt, TimeoutSec: 3,
+			})
+			if test.wantError {
+				if err == nil || !strings.Contains(err.Error(), "session exited before pattern matched") {
+					t.Fatalf("wanted exit error, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if time.Since(start) >= 2*time.Second || !strings.Contains(result.Output, "\r\nlast") {
+				t.Fatalf("exit result = %+v, elapsed = %v", result, time.Since(start))
+			}
+		})
+	}
+}
+
+func TestWaitPromptLearnsCustomPrompt(t *testing.T) {
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	if _, err := client.Create("custom", CreateOptions{Command: "sh", Env: []string{"PS1=custom-prompt"}}); err != nil {
+		t.Fatal(err)
+	}
+	waitForOutput(t, client, "custom", "custom-prompt")
+	result, err := client.Exec("custom", ExecOptions{Input: "echo ready", WaitPrompt: true, TimeoutSec: 2})
+	if err != nil || !strings.HasSuffix(result.Output, "custom-prompt") {
+		t.Fatalf("prompt exec: result = %+v, error = %v", result, err)
+	}
+	if _, _, err := client.Read("custom", ReadModeNew, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	output, _, err := client.WaitRead("custom", "", WaitOptions{WaitPrompt: true, TimeoutSec: 1})
+	if err != nil || output != result.Output {
+		t.Fatalf("prompt recheck: output = %q, error = %v", output, err)
+	}
+}
+
+func TestWaitWithOldDaemonSlicesLocally(t *testing.T) {
+	listener, err := net.Listen("unix", filepath.Join(socketTestDir(t), "old.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	oldOutput := "beforeafter"
+	go func() {
+		for {
+			connection, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			var request Request
+			if json.NewDecoder(connection).Decode(&request) == nil {
+				response := Response{Success: true}
+				switch request.Action {
+				case "size":
+					response.Data = map[string]int{"size": len(oldOutput)}
+				case "send":
+					oldOutput += "fresh"
+				case "read":
+					if request.Mode != readModeFrom {
+						response = Response{Error: "expected a ranged read"}
+						break
+					}
+					response.Data = map[string]any{"output": oldOutput, "position": len(oldOutput), "state": "running"}
+				default:
+					response = Response{Error: "unknown action"}
+				}
+				json.NewEncoder(connection).Encode(response)
+			}
+			connection.Close()
+		}
+	}()
+	client := NewClientWithSocketPath(listener.Addr().String())
+	result, err := client.Exec("legacy", ExecOptions{Input: "go", WaitPattern: "fresh", TimeoutSec: 1})
+	if err != nil || result.Output != "fresh" || result.Position != len("beforeafterfresh") {
+		t.Fatalf("legacy wait: result = %+v, error = %v", result, err)
+	}
+}
+
+func TestProtocolMismatchRestartMessage(t *testing.T) {
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+	connection, err := net.Dial("unix", client.customSocketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	if err := json.NewEncoder(connection).Encode(Request{Action: "ping", Version: ProtocolVersion + 1}); err != nil {
+		t.Fatal(err)
+	}
+	var response Response
+	if err := json.NewDecoder(connection).Decode(&response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Success || !strings.Contains(response.Error, "SIGTERM") || strings.Contains(response.Error, "--stop") {
+		t.Fatalf("invalid mismatch message: %+v", response)
+	}
+}
+
+func TestLooksLikePrompt(t *testing.T) {
+	for _, test := range []struct {
+		line, learned string
+		want          bool
+	}{
+		{line: "project ❯  ", want: true},
+		{line: ">>> ", want: true},
+		{line: "custom", learned: "custom", want: true},
+		{line: "   ", learned: "   "},
+		{line: ">>>"},
+		{line: ">>>\t"},
+		{line: "ordinary output "},
+	} {
+		if got := looksLikePrompt(test.line, test.learned); got != test.want {
+			t.Errorf("looksLikePrompt(%q, %q) = %t, want %t", test.line, test.learned, got, test.want)
+		}
+	}
 }

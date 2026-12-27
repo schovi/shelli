@@ -3,14 +3,15 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
-	"github.com/schovi/shelli/internal/vterm"
 	"github.com/schovi/shelli/internal/daemon"
+	"github.com/schovi/shelli/internal/vterm"
 	"github.com/schovi/shelli/internal/wait"
 	"github.com/spf13/cobra"
 )
@@ -22,24 +23,25 @@ var readCmd = &cobra.Command{
 
 By default, returns new output since last read (instant).
 Use --all for all output from session start (instant).
-Use --wait or --settle for blocking read (returns new output).`,
+Use --wait, --settle, or --wait-prompt for a blocking read.`,
 	Args: cobra.ExactArgs(1),
 	RunE: runRead,
 }
 
 var (
-	readAllFlag       bool
-	readHeadFlag      int
-	readTailFlag      int
-	readWaitFlag      string
-	readSettleFlag    int
-	readTimeoutFlag   int
-	readStripAnsiFlag bool
-	readJsonFlag      bool
-	readFollowFlag    bool
-	readFollowMsFlag  int
-	readSnapshotFlag  bool
-	readCursorFlag    string
+	readAllFlag        bool
+	readHeadFlag       int
+	readTailFlag       int
+	readWaitFlag       string
+	readWaitPromptFlag bool
+	readSettleFlag     int
+	readTimeoutFlag    int
+	readStripAnsiFlag  bool
+	readJsonFlag       bool
+	readFollowFlag     bool
+	readFollowMsFlag   int
+	readSnapshotFlag   bool
+	readCursorFlag     string
 )
 
 func init() {
@@ -47,6 +49,7 @@ func init() {
 	readCmd.Flags().IntVar(&readHeadFlag, "head", 0, "Return first N lines of buffer")
 	readCmd.Flags().IntVar(&readTailFlag, "tail", 0, "Return last N lines of buffer")
 	readCmd.Flags().StringVar(&readWaitFlag, "wait", "", "Wait for regex pattern match")
+	readCmd.Flags().BoolVar(&readWaitPromptFlag, "wait-prompt", false, "Wait for a text prompt after 300 ms of silence")
 	readCmd.Flags().IntVar(&readSettleFlag, "settle", 0, "Wait for N ms of silence")
 	readCmd.Flags().IntVar(&readTimeoutFlag, "timeout", 10, "Max wait time in seconds (for blocking modes)")
 	readCmd.Flags().BoolVar(&readStripAnsiFlag, "strip-ansi", false, "Strip ANSI escape codes")
@@ -62,7 +65,7 @@ func runRead(cmd *cobra.Command, args []string) error {
 
 	hasWait := readWaitFlag != ""
 	hasSettle := readSettleFlag > 0
-	blocking := hasWait || hasSettle
+	blocking := hasWait || hasSettle || readWaitPromptFlag
 
 	modeCount := 0
 	if readAllFlag {
@@ -83,10 +86,13 @@ func runRead(cmd *cobra.Command, args []string) error {
 	}
 
 	if readAllFlag && blocking {
-		return fmt.Errorf("--all cannot be combined with --wait or --settle")
+		return fmt.Errorf("--all cannot be combined with --wait, --settle, or --wait-prompt")
 	}
 	if hasWait && hasSettle {
 		return fmt.Errorf("--wait and --settle are mutually exclusive")
+	}
+	if readWaitPromptFlag && (hasWait || cmd.Flags().Changed("settle")) {
+		return fmt.Errorf("--wait-prompt cannot be combined with --wait or --settle")
 	}
 
 	if readCursorFlag != "" && (readSnapshotFlag || readFollowFlag) {
@@ -94,15 +100,15 @@ func runRead(cmd *cobra.Command, args []string) error {
 	}
 
 	if readSnapshotFlag {
-		if readFollowFlag || readAllFlag || hasWait {
-			return fmt.Errorf("--snapshot cannot be combined with --follow, --all, or --wait")
+		if readFollowFlag || readAllFlag || hasWait || readWaitPromptFlag {
+			return fmt.Errorf("--snapshot cannot be combined with --follow, --all, --wait, or --wait-prompt")
 		}
 		return runReadSnapshot(name)
 	}
 
 	if readFollowFlag {
 		if readAllFlag || readHeadFlag > 0 || readTailFlag > 0 || blocking || readJsonFlag {
-			return fmt.Errorf("--follow cannot be combined with --all, --head, --tail, --wait, --settle, or --json")
+			return fmt.Errorf("--follow cannot be combined with --all, --head, --tail, --wait, --settle, --wait-prompt, or --json")
 		}
 		return runReadFollow(name)
 	}
@@ -120,34 +126,11 @@ func runRead(cmd *cobra.Command, args []string) error {
 	tailLines := readTailFlag
 
 	if blocking {
-		_, startPos, readErr := client.Read(name, "all", 0, 0)
-		if readErr != nil {
-			return readErr
-		}
-
-		output, pos, err = wait.ForOutput(
-			func() (string, int, error) { return client.Read(name, "all", 0, 0) },
-			wait.Config{
-				Pattern:       readWaitFlag,
-				SettleMs:      readSettleFlag,
-				TimeoutSec:    readTimeoutFlag,
-				StartPosition: startPos,
-				SizeFunc:      func() (int, error) { return client.Size(name) },
-			},
-		)
-		if err == nil {
-			if headLines > 0 || tailLines > 0 {
-				output = daemon.LimitLines(output, headLines, tailLines)
-			}
-			if readCursorFlag != "" {
-				if _, _, advErr := client.ReadWithCursor(name, "new", readCursorFlag, 0, 0); advErr != nil {
-					return fmt.Errorf("advance cursor: %w", advErr)
-				}
-			} else {
-				if _, _, advErr := client.Read(name, "new", 0, 0); advErr != nil {
-					return fmt.Errorf("advance read position: %w", advErr)
-				}
-			}
+		output, pos, err = client.WaitRead(name, readCursorFlag, daemon.WaitOptions{
+			WaitPattern: readWaitFlag, SettleMs: readSettleFlag, WaitPrompt: readWaitPromptFlag, TimeoutSec: readTimeoutFlag,
+		})
+		if headLines > 0 || tailLines > 0 {
+			output = daemon.LimitLines(output, headLines, tailLines)
 		}
 	} else {
 		mode := daemon.ReadModeNew
@@ -161,7 +144,7 @@ func runRead(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	if err != nil {
+	if err != nil && (!errors.Is(err, wait.ErrSessionExited) || output == "") {
 		return err
 	}
 
@@ -183,7 +166,7 @@ func runRead(cmd *cobra.Command, args []string) error {
 		fmt.Print(output)
 	}
 
-	return nil
+	return err
 }
 
 func runReadSnapshot(name string) error {

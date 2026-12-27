@@ -41,7 +41,8 @@ No raw byte storage is used for TUI sessions. The emulator handles:
 An atomic version counter increments on every `Write()`. This replaces byte-count-based change detection:
 - `handleSize` returns the version counter for TUI sessions
 - `handleRead` with `ReadModeNew` compares version against stored read position
-- Wait/settle loops poll the version counter
+- Pattern and settle waits fetch the full screen after its version changes.
+- TUI sessions reject `--wait-prompt`. Use a pattern when you know the expected screen text.
 
 ### Non-TUI sessions
 
