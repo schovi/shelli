@@ -68,6 +68,7 @@ Flags:
 - `--cols N`: Terminal columns (default: 80)
 - `--rows N`: Terminal rows (default: 24)
 - `--tui`: Keep the current screen of a full-screen app, not a log
+- `--if-not-exists`: Return the session if it already runs, instead of an error
 - `--json`: Output session info as JSON
 
 Examples:
@@ -163,6 +164,7 @@ shelli read <name> [flags]
 **Instant modes** (non-blocking):
 - (default): New output since last read
 - `--all`: All output from session start
+- `--head N` / `--tail N`: First or last N lines
 
 **Streaming mode** (for TUIs):
 - `--follow` / `-f`: Continuous output like `tail -f`
@@ -199,13 +201,25 @@ shelli read tui-app --snapshot --strip-ansi       # clean TUI frame
 shelli read tui-app --snapshot --tail 10          # last 10 lines of TUI
 ```
 
+### search - Find lines in the output
+
+```bash
+shelli search <name> <pattern> [flags]
+```
+
+Flags:
+- `--before N`, `--after N`, `--around N`: Lines of context
+- `--ignore-case`: Case-insensitive search
+- `--strip-ansi`: Remove ANSI escape codes before the search
+- `--json`: Output as JSON
+
 ### list - List all sessions
 
 ```bash
 shelli list [--json]
 ```
 
-Shows name, PID, command, created time, running status.
+Shows name, state (running or stopped), PID, and command.
 
 ### info - Get detailed session info
 
@@ -407,16 +421,13 @@ shelli kill db
 
 ```bash
 # When a command asks for confirmation
-shelli send session "rm -i file.txt"
-shelli read session --wait '\[y/n\]'
-shelli send session "y"  # Answer with newline
+shelli send session "rm -i file.txt\n"
+shelli read session --wait 'remove .*\?'
+shelli send session "y\n"
 shelli read session --settle 500
 
-# Password prompt (be careful with credentials)
-shelli send session "sudo command"
-shelli read session --wait 'Password:'
-shelli send session "password"  # Sends with newline
-shelli read session --settle 1000
+# Password prompt: stop here and ask the user. Everything you send becomes part of your context
+shelli exec session "sudo command" --wait '[Pp]assword.*:'
 ```
 
 ## Error Handling
@@ -458,8 +469,8 @@ shelli create session --cmd "command"
 - **Daemon-based**: First command auto-starts daemon if not running
 - **PTY-backed**: Sessions use pseudo-terminals for full terminal emulation
 - **Output buffering**: All output is buffered with position tracking
-- **Socket communication**: CLI talks to daemon via Unix socket (`/tmp/shelli-{uid}/shelli.sock`)
-- **Max output**: Default 10MB buffer per session (configurable via daemon `--max-output`)
+- **Socket communication**: CLI talks to daemon via Unix socket (`$TMPDIR/shelli-{uid}/shelli.sock`, or `/tmp` without `TMPDIR`)
+- **Output size**: Files have no limit, so `clear` a session that prints a lot. With `--memory-backend`, `--max-output` applies (default 10MB)
 - **Per-consumer cursors**: `--cursor` flag (or MCP `cursor` param) allows multiple consumers to independently track read positions on the same session
 
 ## Full-screen apps
@@ -480,44 +491,11 @@ shelli read mon --follow                 # stream the screen for a person
 
 ### Chat-style apps
 
-Some TUI apps use line-based input/output and work with shelli, but may need special handling:
-
-**Example: OpenClaw TUI**
-
-OpenClaw TUI (`openclaw tui`) is a chat interface for AI agents. It works with shelli by sending message and Enter as separate writes:
+Some apps submit only when Enter arrives as its own key press. Send the text and Enter as separate arguments:
 
 ```bash
-# Step 1: Create SSH session and launch TUI
-shelli create openclaw --cmd "ssh user@host"
-shelli read openclaw --settle 3000
-shelli send openclaw "openclaw tui\n"
-shelli read openclaw --settle 3000
-
-# Step 2: Send message then Enter as separate writes
-shelli send openclaw "Hello, this is my message" "\r"
-
-# Step 3: Wait for response
-sleep 8  # Allow time for AI to respond
-shelli read openclaw --strip-ansi
+shelli send chat "your message" "\r"
+shelli read chat --settle 3000 --timeout 60 --strip-ansi
 ```
 
-**Why separate writes?**
-
-TUI apps often buffer input and only submit when Enter is pressed as a separate keypress event. By using multiple arguments:
-1. First arg sends your text
-2. Second arg `"\r"` sends carriage return as a separate write, triggering submit
-
-**Pattern for TUIs with input buffers:**
-```bash
-# Message then Enter as separate writes
-shelli send session "your message" "\r"
-
-# If \r doesn't work, try \n
-shelli send session "your message" "\n"
-```
-
-**Debugging TUI issues:**
-1. Read all output: `shelli read session --all --strip-ansi`
-2. Look for status lines showing "idle" or "connected"
-3. Check if your message appears in input area vs chat history
-4. If stuck, try Ctrl+C: `shelli send session "\x03"`
+If the text stays in the input box, try `"\n"` in place of `"\r"`.

@@ -5,7 +5,7 @@
 <h1 align="center">shelli</h1>
 
 <p align="center">
-  <strong>Shell Interface</strong> — Persistent shell sessions for AI agents
+  <strong>Shell Interface</strong>: persistent shell sessions for AI agents
 </p>
 
 <p align="center">
@@ -51,7 +51,7 @@ shelli ships as a single **Claude Code plugin**. Installing it gives Claude two 
 
 ### 1. Install the plugin
 
-This repository doubles as a Claude Code plugin marketplace. Run these inside Claude Code:
+This repository doubles as a Claude Code plugin marketplace. Run these in a terminal:
 
 ```bash
 # Register this repo as a marketplace (one time)
@@ -117,18 +117,13 @@ To enable shelli for an entire project, commit this to the project's `.claude/se
 
 ### Alternative: MCP server without the plugin
 
-If you want only the MCP tools and not the skills or `/shelli` command, skip the plugin and register the server directly in `~/.claude/settings.json`:
+If you want only the MCP tools and not the skills or `/shelli` command, skip the plugin and register the server directly:
 
-```json
-{
-  "mcpServers": {
-    "shelli": {
-      "command": "shelli",
-      "args": ["daemon", "--mcp"]
-    }
-  }
-}
+```bash
+claude mcp add shelli -- shelli daemon --mcp
 ```
+
+Add `--scope user` to use it in all your projects.
 
 This exposes the same tools listed above, but Claude won't have the guidance about when to reach for them.
 
@@ -196,7 +191,8 @@ Flags:
 - `--cwd /path` - Set working directory
 - `--cols N` - Terminal columns (default: 80)
 - `--rows N` - Terminal rows (default: 24)
-- `--tui` - Enable TUI mode (auto-truncate buffer on frame boundaries)
+- `--tui` - Keep the current screen of a full-screen app, not a log
+- `--if-not-exists` - Return the session if it already runs, instead of an error
 - `--json` - Output as JSON
 
 A session starts in your current directory with your current environment. `--cwd` and `--env` override them.
@@ -281,6 +277,7 @@ shelli read <name> [flags]
 **Instant modes** (non-blocking):
 - (default) - New output since last read
 - `--all` - All output from session start
+- `--head N` / `--tail N` - First or last N lines. Also limits the result of a blocking mode
 
 **Streaming mode**:
 - `--follow` / `-f` - Continuous output like `tail -f` (great for TUIs)
@@ -293,7 +290,6 @@ shelli read <name> [flags]
 - `--wait "pattern"` - Match a regex against raw or ANSI-stripped output
 - `--wait-prompt` - Wait for a text prompt after 300 ms of silence. TUI sessions do not support this mode.
 - `--settle N` - Wait for N ms of silence
-- `--head N` / `--tail N` - Limit output lines after the wait completes
 
 Choose one blocking mode. Pattern and settle waits start at the later of the selected cursor and the last input.
 Prompt waits return output since the last input, even if a previous read returned it.
@@ -339,7 +335,7 @@ shelli search db "SELECT" --ignore-case          # case-insensitive
 
 ### list
 
-List all sessions with their state.
+List all sessions.
 
 ```bash
 shelli list [--json]
@@ -434,20 +430,22 @@ Sessions have explicit states with clear transitions:
 
 ## Storage
 
-By default, shelli stores session output in files at `/tmp/shelli-{uid}/data/`:
+By default, shelli stores session output in files in the temporary directory of your user: `$TMPDIR/shelli-{uid}/data/`, or `/tmp/shelli-{uid}/data/` when `TMPDIR` is not set.
 
 ```
-/tmp/shelli-{uid}/data/
+shelli-{uid}/data/
 ├── mysession.out    # raw PTY output (0600 permissions)
 └── mysession.meta   # JSON metadata (state, pid, timestamps)
 ```
 
 This means:
 - **Output survives daemon restart** - stopped sessions are recovered
-- **Unlimited output size** - no buffer limits
+- **No size limit** - a session that prints a lot can fill the disk. `clear` empties its file
 - **Persistent read position** - continues where you left off
 
 ### Daemon Flags
+
+The first command starts the daemon with the defaults. To use other settings, start it yourself before that:
 
 ```bash
 shelli daemon [flags]
@@ -455,17 +453,19 @@ shelli daemon [flags]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--data-dir` | `/tmp/shelli-{uid}/data` | Directory for session files |
+| `--data-dir` | `$TMPDIR/shelli-{uid}/data` | Directory for session files |
 | `--memory-backend` | `false` | Use in-memory storage (no persistence) |
 | `--stopped-ttl` | (disabled) | Auto-delete stopped sessions after duration |
-| `--max-output` | `10MB` | Buffer size limit (memory backend only) |
+| `--max-output` | `10MB` | Buffer size limit per session (memory backend only) |
+| `--log-file` | (disabled) | Write daemon logs to a file |
+| `--mcp` | `false` | Run as an MCP server over stdio. It uses the running daemon or starts one, and ignores the other flags |
 
 Examples:
 ```bash
 # Use custom storage location
 shelli daemon --data-dir /tmp/shelli-sessions
 
-# Memory-only mode (v0.3 behavior)
+# Keep output in memory only
 shelli daemon --memory-backend --max-output 50MB
 
 # Auto-cleanup stopped sessions after 1 hour
@@ -509,46 +509,27 @@ shelli send myshell "\x04"
 # Tab completion
 shelli send myshell "doc\t"
 
-# Answer a yes/no prompt without newline, then send newline
-shelli send myshell "y"
-shelli send myshell ""              # just newline
+# Answer a yes/no prompt and press Enter
+shelli send myshell "y\n"
 ```
 
 ## Architecture
 
-shelli uses a daemon process to maintain PTY handles across CLI invocations:
+A daemon owns the terminals, so sessions survive between commands and agents:
 
 ```
-┌─────────────────────────────────────────────────────────────────────┐
-│                         Claude Code                                  │
-│  Tool call: shelli/exec                                             │
-└──────────────────────────────┬──────────────────────────────────────┘
-                               │ JSON-RPC over stdio (MCP)
-                               ▼
-┌─────────────────────────────────────────────────────────────────────┐
-│                      shelli daemon                                   │
-│                                                                      │
-│  ┌────────────────────┐      ┌────────────────────────────────┐    │
-│  │ MCP Server         │      │ Socket Server                  │    │
-│  │ (--mcp flag)       │      │ (/tmp/shelli-{uid}/shelli.sock)│    │
-│  └─────────┬──────────┘      └─────────────┬──────────────────┘    │
-│            └───────────┬───────────────────┘                        │
-│                        ▼                                            │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │ Session Manager                                              │   │
-│  │ PTY sessions accessible via both MCP and CLI                 │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────────────────┘
-                               ▲
-                               │ Unix socket
-┌──────────────────────────────┴──────────────────────────────────────┐
-│                         shelli CLI                                   │
-│  $ shelli create / exec / send / read / search / list / info /       │
-│  $         clear / resize / stop / kill                              │
-└─────────────────────────────────────────────────────────────────────┘
+Claude Code, Codex, ...             you, scripts
+        │ MCP over stdio                 │
+        ▼                                ▼
+shelli daemon --mcp                 shelli CLI
+        └───────────────┬────────────────┘
+                        │ Unix socket (shelli-{uid}/shelli.sock)
+                        ▼
+                  shelli daemon
+         terminal sessions and their output
 ```
 
-- First CLI command auto-starts the daemon if not running. It keeps running after that terminal closes
+- The first command or MCP call starts the daemon if it is not running. It keeps running after that terminal closes
 - One daemon runs per user. After an upgrade, the old daemon keeps its sessions and serves new clients until you stop it
 - Daemon manages PTY handles and session state
 - Sessions are shared between MCP and CLI
@@ -574,47 +555,24 @@ shelli read py --all        # still works!
 shelli kill py
 ```
 
-## Limitations
+## Full-screen apps
 
-### TUI Applications
-
-shelli supports TUI applications using `--follow` mode, `--tui` mode for buffer management, and `--snapshot` for clean frame capture:
+Create the session with `--tui`. A terminal emulator then keeps the current screen, and `read` returns that screen:
 
 ```bash
-shelli create mon --cmd "btop" --tui   # TUI mode auto-truncates buffer
-shelli read mon --follow               # streams output continuously
-shelli read mon --snapshot --strip-ansi  # force redraw, get clean frame
+shelli create mon --cmd "btop" --tui
+shelli read mon --strip-ansi             # current screen as text
+shelli send mon "\e[B" "\r"              # Down, then Enter
+shelli read mon --snapshot --strip-ansi  # force a redraw, then read
+shelli read mon --follow                 # stream the screen
 ```
 
-**TUI Mode (`--tui` flag):**
+Limits:
+- A `--tui` session has no scrollback and does not support `--wait-prompt`
+- `--snapshot` resizes the terminal for a moment. Some apps treat that as a key press
+- Mouse input is not supported
 
-When enabled, shelli uses multiple detection strategies to identify frame boundaries and truncate old content:
-
-| Strategy | Trigger | Apps |
-|----------|---------|------|
-| Screen clear | ESC[2J, ESC[?1049h, ESC c | vim, less, nano |
-| Sync mode | ESC[?2026h (begin) | Claude Code, modern terminals |
-| Cursor home | ESC[1;1H (with reset) | k9s, btm, htop |
-| Size cap | Buffer > 100KB after frame | Fallback after frame detection |
-
-This reduces storage from ~50MB to ~2KB for typical TUI sessions.
-
-**What works well** (9/9 test score):
-- System monitors: `btop`, `htop`, `glances`, `k9s`
-- File managers: `ranger`, `nnn`, `yazi`, `vifm`, `mc`
-- Git tools: `lazygit`, `tig`
-- Editors/viewers: `vim`, `less`, `micro`, `bat`
-- Chat clients: `weechat`, `irssi`, `newsboat`
-
-See [docs/TUI.md](docs/TUI.md) for detailed TUI internals, app compatibility, and known limitations.
-
-Apps with complex mouse/input handling may behave unexpectedly.
-
-**shelli works best with:**
-- REPLs (Python, Node, Ruby, etc.)
-- Database CLIs (psql, mysql, sqlite3)
-- SSH sessions
-- TUI monitors and dashboards (with `--follow` and `--tui`)
+[docs/TUI.md](docs/TUI.md) lists the tested apps, such as `vim`, `htop`, `lazygit` and `k9s`, and explains how it works.
 
 ## Development
 

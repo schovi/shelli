@@ -162,14 +162,6 @@ func (r *ToolRegistry) handler(name string) toolHandler {
 	return nil
 }
 
-func (r *ToolRegistry) Call(ctx context.Context, name string, args json.RawMessage) (*CallToolResult, error) {
-	handler := r.handler(name)
-	if handler == nil {
-		return nil, fmt.Errorf("unknown tool: %s", name)
-	}
-	return r.call(ctx, handler, args)
-}
-
 func (r *ToolRegistry) call(ctx context.Context, handler toolHandler, args json.RawMessage) (*CallToolResult, error) {
 	if r.client != nil {
 		r.startup.Lock()

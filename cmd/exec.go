@@ -41,7 +41,7 @@ var (
 func init() {
 	execCmd.Flags().StringVar(&execWaitFlag, "wait", "", "Wait for regex pattern match")
 	execCmd.Flags().BoolVar(&execWaitPromptFlag, "wait-prompt", false, "Wait for a text prompt after 300 ms of silence")
-	execCmd.Flags().IntVar(&execSettleFlag, "settle", 500, "Wait for N ms of silence (default 500)")
+	execCmd.Flags().IntVar(&execSettleFlag, "settle", 500, "Wait for N ms of silence")
 	execCmd.Flags().IntVar(&execTimeoutFlag, "timeout", 10, "Max wait time in seconds")
 	execCmd.Flags().BoolVar(&execStripAnsiFlag, "strip-ansi", false, "Strip ANSI escape codes")
 	execCmd.Flags().BoolVar(&execJsonFlag, "json", false, "Output as JSON")

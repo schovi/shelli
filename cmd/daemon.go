@@ -42,7 +42,7 @@ func init() {
 	daemonCmd.Flags().BoolVar(&daemonMCPFlag, "mcp", false,
 		"Run as MCP server (JSON-RPC over stdio)")
 	daemonCmd.Flags().StringVar(&daemonDataDirFlag, "data-dir", "",
-		"Directory for session output files (default: /tmp/shelli-{uid}/data)")
+		"Directory for session output files (default: $TMPDIR/shelli-{uid}/data)")
 	daemonCmd.Flags().BoolVar(&daemonMemoryBackend, "memory-backend", false,
 		"Use in-memory storage instead of file-based (no persistence)")
 	daemonCmd.Flags().StringVar(&daemonStoppedTTLFlag, "stopped-ttl", "",

@@ -33,7 +33,7 @@ func init() {
 	createCmd.Flags().StringVar(&createCwdFlag, "cwd", "", "Set working directory")
 	createCmd.Flags().IntVar(&createColsFlag, "cols", 80, "Terminal columns")
 	createCmd.Flags().IntVar(&createRowsFlag, "rows", 24, "Terminal rows")
-	createCmd.Flags().BoolVar(&createTUIFlag, "tui", false, "Enable TUI mode (auto-truncate buffer on frame boundaries)")
+	createCmd.Flags().BoolVar(&createTUIFlag, "tui", false, "Keep the current screen of a full-screen app, not a log")
 	createCmd.Flags().BoolVar(&createIfNotExistsFlag, "if-not-exists", false, "Return existing session if already running instead of error")
 }
 

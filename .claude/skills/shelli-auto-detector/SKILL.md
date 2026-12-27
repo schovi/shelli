@@ -94,7 +94,7 @@ shelli exec db-users "\\dt" --wait-prompt --strip-ansi
 ```bash
 # User says: "Set up the build environment and then compile"
 shelli create build-env --cmd "bash"
-shelli exec build-env "export PATH=$PATH:/opt/tools/bin" --wait-prompt
+shelli exec build-env 'export PATH=$PATH:/opt/tools/bin' --wait-prompt
 shelli exec build-env "source setup.sh" --wait-prompt
 shelli exec build-env "make build" --settle 5000
 ```
@@ -117,9 +117,9 @@ shelli exec build-env "make build" --settle 5000
 # User says: "Run the setup wizard for the new project"
 shelli create setup --cmd "bash"
 shelli exec setup "./setup-wizard.sh" --wait '\[y/n\]'
-shelli send setup "y"
+shelli send setup "y\n"
 shelli read setup --wait 'name:'
-shelli send setup "my-project"
+shelli send setup "my-project\n"
 ```
 
 ### Long-Running Processes
@@ -138,49 +138,18 @@ shelli read devserver --wait 'ready' --timeout 60
 # Server is ready, session stays open for logs/restarts
 ```
 
-### AI Agent TUIs (OpenClaw, etc.)
+### Full-screen and chat apps
 
 **Trigger phrases:**
-- "talk to the AI agent...", "chat with Zephyr..."
-- "openclaw tui", "connect to OpenClaw..."
-- "message the agent on the server..."
+- "open it in vim...", "check htop...", "use lazygit..."
+- "talk to the agent in its TUI..."
 
-**Key insight:** Line-based TUIs like OpenClaw work with shelli but need message + Enter sent as separate PTY writes.
+**Action:** Create the session with `--tui`. Send text and Enter as separate inputs, because some apps submit only on a separate Enter.
 
-**Action:** SSH to host, launch TUI, send message and Enter together using `inputs` array.
-
-**MCP (preferred):**
 ```json
-// Create SSH session
-{"name": "openclaw", "command": "ssh user@vps.example.com"}
-
-// Launch TUI
-{"name": "openclaw", "inputs": ["openclaw tui", "\r"]}
-
-// Send message + Enter in ONE call (not two!)
-{"name": "openclaw", "inputs": ["Hey Zephyr, checking in!", "\r"]}
+create  {"name": "chat", "command": "my-agent tui", "tui": true}
+send    {"name": "chat", "inputs": ["Hello", "\\r"]}
 ```
-
-**CLI equivalent:**
-```bash
-shelli create openclaw --cmd "ssh user@vps.example.com"
-shelli read openclaw --settle 3000
-shelli send openclaw "openclaw tui" "\r"
-shelli read openclaw --settle 3000
-
-# Send message + Enter as separate writes (single command)
-shelli send openclaw "Hey Zephyr, checking in!" "\r"
-
-# Wait for AI response
-sleep 8
-shelli read openclaw --strip-ansi
-```
-
-**Why `inputs` array?** The TUI has an input buffer. Each element in `inputs` is a separate PTY write - the text goes to the buffer, then `\r` triggers submit. This is more efficient than two separate calls.
-
-**Common mistakes:**
-- Using `exec` which auto-adds newline (message appears in input field but never submits)
-- Making two separate `send` calls instead of one with `inputs` array (wastes API tokens)
 
 ## Decision Logic
 
@@ -213,9 +182,8 @@ shelli read openclaw --strip-ansi
 | `kubectl get pods` | Bash | One-off output |
 | `npm test` | Bash | Exits with status |
 | `npm run dev` + "watch for errors" | shelli | Long-running |
-| `openclaw tui` | shelli | TUI with two-step submit |
-| `vim file.txt` | shelli (--tui) | Full-screen TUI, use TUI mode with snapshot |
-| `htop` | shelli (--tui) | Full-screen TUI, use TUI mode with snapshot |
+| `vim file.txt` | shelli (--tui) | Full-screen app |
+| `htop` | shelli (--tui) | Full-screen app |
 
 ## Proactive Suggestions
 
