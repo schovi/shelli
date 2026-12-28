@@ -44,7 +44,7 @@ make build
 
 shelli ships as a single **Claude Code plugin**. Installing it gives Claude two things at once:
 
-- **Skills + the `/shelli` command** that teach Claude *when* to use a persistent session (SSH, REPLs, databases, long-running or stateful workflows) and *how* to drive one.
+- **A skill** that teaches Claude *when* to use a persistent session (SSH, REPLs, databases, interactive programs) and *how* to drive one. Type `/shelli:shelli <task>` to ask for a session yourself.
 - **The `shelli` MCP server**, which provides the tools Claude actually calls. The plugin bundles it, so there is **no separate MCP setup** to do.
 
 > **Prerequisite:** install the `shelli` binary first (see [Installation](#installation)) and make sure it is on your `PATH`. The MCP server is just `shelli daemon --mcp`, so the plugin can only connect once the binary is found.
@@ -85,14 +85,14 @@ Once connected, Claude can call these operations:
 
 | Tool | What it does |
 |------|--------------|
-| `create` | Start a session |
+| `create` | Start a session, return its first output or screen |
 | `exec` | Type a line, press Enter, return the output |
 | `send` | Send keystrokes, return the resulting output or screen |
 | `read` | Return new output, all output, the first or last lines, or lines that match `search` |
 | `list` | List sessions, or show one in detail |
 | `manage` | `stop`, `kill`, `clear`, or `resize` a session |
 
-`exec` and `send` return when the prompt is back. Without a prompt they return after `settle_ms` of silence (2000 for `exec`, 500 for `send`) and say so, because the program may still run or wait for an answer. Raise `settle_ms` for slow, quiet commands, or set `wait_pattern` to wait for a regex. `read` waits only when you set one of them.
+`create`, `exec` and `send` return at a prompt. Without a prompt they return after `settle_ms` of silence (2000, or 500 for `send` and for `create` with `tui`) and say so, because the program may still run or wait for an answer. Raise `settle_ms` for slow, quiet commands, or set `wait_pattern` to wait for a regex. `read` waits only when you set one of them.
 
 A result holds all output that the agent has not seen yet, also from background jobs. Results are plain text without colors. Output over 50,000 bytes loses its middle: use `search`, `head`, `tail`, or a larger `max_output_bytes`. `search` returns up to 200 matches.
 
@@ -117,7 +117,7 @@ To enable shelli for an entire project, commit this to the project's `.claude/se
 
 ### Alternative: MCP server without the plugin
 
-If you want only the MCP tools and not the skills or `/shelli` command, skip the plugin and register the server directly:
+If you want only the MCP tools and not the skill, skip the plugin and register the server directly:
 
 ```bash
 claude mcp add shelli -- shelli daemon --mcp
@@ -125,7 +125,7 @@ claude mcp add shelli -- shelli daemon --mcp
 
 Add `--scope user` to use it in all your projects.
 
-This exposes the same tools listed above, but Claude won't have the guidance about when to reach for them.
+The server tells Claude in a few sentences when to use the tools. The skill adds examples and the CLI.
 
 ### Example interactions
 

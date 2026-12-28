@@ -677,6 +677,8 @@ func TestLooksLikePrompt(t *testing.T) {
 		{line: ">>> ", want: true},
 		{line: "custom", learned: "custom", want: true},
 		{line: "   ", learned: "   "},
+		{line: "Create project demo? [y/N] ", want: true},
+		{line: "Continue? ", want: true},
 		{line: ">>>"},
 		{line: ">>>\t"},
 		{line: "ordinary output "},

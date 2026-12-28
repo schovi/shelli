@@ -1,5 +1,6 @@
 ---
 name: tui-test
+disable-model-invocation: true
 description: "Test how well shelli drives TUI applications, with a scored protocol for each app. Use only when working on the shelli repository itself, after changes to TUI sessions, snapshots or the terminal emulator."
 ---
 

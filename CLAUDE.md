@@ -93,7 +93,8 @@ CLI and MCP use the same daemon client for waits. The client can still poll olde
 - **VT emulator response bridge**: The emulator automatically handles terminal capability queries (DA1, DA2, DSR, etc.) and writes responses to its internal pipe. A `ReadResponses` goroutine drains them into a bounded queue. A separate goroutine writes them to the PTY master.
 - **Snapshot read**: `--snapshot` triggers a resize cycle (SIGWINCH) to force a full TUI redraw, waits for the emulator version to settle, then reads `screen.String()` (plain text). No storage clearing or frame detection needed.
 - **Per-consumer cursors**: Optional `cursor` parameter on read operations. Each named cursor tracks its own read position (byte offset for non-TUI, version counter for TUI), allowing multiple consumers to tail the same session independently. Without a cursor, the global `ReadPos` is used (backward compatible).
-- **MCP waits**: `exec` and `send` return at a prompt, or after a silence with a note. `wait.Config` combines `SettleMs` with `WaitPrompt` or `Pattern` for this. CLI flags stay exclusive
+- **MCP instructions**: Clients that load tools on demand first show an agent only the tool names and the `instructions` in `tools.go`. So those say what every tool is for. Agents that have the MCP tools rarely load the skill
+- **MCP waits**: `create`, `exec` and `send` return at a prompt, or after a silence with a note. `wait.Config` combines `SettleMs` with `WaitPrompt` or `Pattern` for this. CLI flags stay exclusive
 - **Echoed input**: A pattern does not match the typed command that the terminal echoes. `wait/echo.go` traces the echo, and uses the marks of line editors and shell integrations when they redraw it
 - **MCP read position**: Every MCP call returns all output that the agent has not seen. The position moves after the response went out (`CallToolResult.delivered`), so a cancelled or lost call loses nothing
 - **Keys in TUI sessions**: The daemon rewrites arrow, Home and End keys when the app set application cursor mode, and sends Enter as a carriage return
@@ -111,11 +112,9 @@ This repo is both the shelli source and a Claude Code plugin marketplace.
 Plugin contents (all paths relative to the plugin root `.claude/`):
 - `.claude-plugin/plugin.json`: plugin manifest. References the bundled MCP server via `"mcpServers": "./.mcp.json"`.
 - `.mcp.json`: bundled MCP server config. Runs `shelli daemon --mcp` (the `shelli` binary must be on `PATH`). Installing the plugin installs this MCP server too.
-- `commands/shelli.md`: the `/shelli` slash command.
 - `skills/`:
-  - `shelli/SKILL.md`: Full command reference
-  - `shelli-auto-detector/SKILL.md`: Pattern detection for automatic usage
-  - `tui-test/SKILL.md`: Automated TUI app testing protocol
+  - `shelli/SKILL.md`: When to use a session, and how with MCP or the CLI. Flags are left to `--help`. Keep it short, agents pay for all of it on each load
+  - `tui-test/SKILL.md`: Automated TUI app testing protocol. Only a user can start it, so its description costs plugin users nothing
 
 The plugin teaches Claude when to use shelli (SSH, REPLs, databases, stateful workflows) and provides native tool integration via the bundled MCP server.
 
@@ -133,11 +132,11 @@ When making changes, keep documentation in sync across these files:
 
 | Change Type | Update These Files |
 |-------------|-------------------|
-| New CLI command/flag | README.md, `.claude/skills/shelli/SKILL.md` |
+| New CLI command/flag | README.md. `.claude/skills/shelli/SKILL.md` only if agents need it often |
 | New MCP tool/parameter | README.md, `.claude/skills/shelli/SKILL.md`, `internal/mcp/tools.go` schema |
 | Architecture change | CLAUDE.md, README.md (if user-facing) |
 | New internal component | CLAUDE.md |
-| Plugin behavior change | `.claude/skills/shelli-auto-detector/SKILL.md` |
+| Plugin behavior change | `.claude/skills/shelli/SKILL.md`, version in `plugin.json` |
 | CLI/MCP interface change | `.claude/skills/tui-test/SKILL.md` (update test protocol, app registry, and commands to match new interface) |
 | TUI behavior change | `docs/TUI.md`, CLAUDE.md |
 

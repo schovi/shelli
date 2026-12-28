@@ -150,6 +150,9 @@ func runRead(cmd *cobra.Command, args []string) error {
 
 	if readStripAnsiFlag {
 		output = vterm.StripDefault(output)
+		if tui, tuiErr := client.IsTUI(name); tuiErr == nil && tui {
+			output = vterm.TrimPadding(output) + "\n"
+		}
 	}
 
 	if readJsonFlag {
@@ -182,7 +185,7 @@ func runReadSnapshot(name string) error {
 	}
 
 	if readStripAnsiFlag {
-		output = vterm.StripDefault(output)
+		output = vterm.TrimPadding(vterm.StripDefault(output)) + "\n"
 	}
 
 	if readJsonFlag {

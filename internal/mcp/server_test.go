@@ -195,29 +195,7 @@ func TestStdioCancellation(t *testing.T) {
 }
 
 func TestCancelledReadPreservesFutureOutput(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "shelli-mcp-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-	background, err := daemon.NewServer(daemon.WithSocketDir(dir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	listening := make(chan error, 1)
-	go func() { listening <- background.Start() }()
-	defer func() {
-		background.Shutdown()
-		if err := <-listening; err != nil {
-			t.Error(err)
-		}
-	}()
-	client := daemon.NewClientWithSocketPath(dir + "/shelli.sock")
-	for deadline := time.Now().Add(time.Second); !client.Ping(); time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("daemon did not start")
-		}
-	}
+	client := startDaemon(t)
 	if _, err := client.Create("one", daemon.CreateOptions{Command: "cat"}); err != nil {
 		t.Fatal(err)
 	}
@@ -296,6 +274,63 @@ func TestStdioCancelsCallsAtDrainLimit(t *testing.T) {
 	}
 	if len(output) != 0 {
 		t.Fatal("cancelled read replied")
+	}
+}
+
+func startDaemon(t *testing.T) *daemon.Client {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "shelli-mcp-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	background, err := daemon.NewServer(daemon.WithSocketDir(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	listening := make(chan error, 1)
+	go func() { listening <- background.Start() }()
+	t.Cleanup(func() {
+		background.Shutdown()
+		if err := <-listening; err != nil {
+			t.Error(err)
+		}
+	})
+	client := daemon.NewClientWithSocketPath(dir + "/shelli.sock")
+	for deadline := time.Now().Add(time.Second); !client.Ping(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("daemon did not start")
+		}
+	}
+	return client
+}
+
+func resultText(result *CallToolResult) string {
+	var text strings.Builder
+	for _, block := range result.Content {
+		text.WriteString(block.Text + "\n")
+	}
+	return text.String()
+}
+
+func TestCreateReturnsFirstOutput(t *testing.T) {
+	tools := &ToolRegistry{client: startDaemon(t)}
+	for _, test := range []struct{ args, want string }{
+		{`{"name":"prompt","command":"sh -c 'printf \"ready> \"; cat'"}`, "ready>"},
+		{`{"name":"screen","command":"sh -c 'sleep 1; printf me; printf nu; cat'","tui":true}`, "menu"},
+		{`{"name":"server","command":"sh -c 'echo building; sleep 1; echo rea\"\"dy; cat'","wait_pattern":"ready"}`, "ready"},
+		{`{"name":"ended","command":"sh -c 'echo broken; exit 3'"}`, "exit code 3"},
+	} {
+		result, err := tools.callCreate(context.Background(), json.RawMessage(test.args))
+		if err != nil || !strings.Contains(resultText(result), test.want) {
+			t.Errorf("%s: got %+v, %v, want %q", test.args, result, err, test.want)
+			continue
+		}
+		result.delivered()
+	}
+	result, err := tools.callRead(context.Background(), json.RawMessage(`{"name":"prompt"}`))
+	if err != nil || strings.Contains(resultText(result), "ready>") {
+		t.Errorf("read repeated the first output: %+v, %v", result, err)
 	}
 }
 
